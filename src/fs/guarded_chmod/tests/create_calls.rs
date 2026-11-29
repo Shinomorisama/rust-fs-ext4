@@ -66,6 +66,40 @@ fn linear_create_entry_validation_rejects_wrong_inode_and_peer_change() {
     assert!(dev.bytes() == before);
 }
 
+#[test]
+fn linear_create_rejects_nonempty_staged_child_before_effects() {
+    let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
+    let mut context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let inode = fs.read_inode_verified(parent).unwrap().0;
+    let parent = InodeRef::new(parent, inode.generation);
+    let name = b"empty-child";
+    let mut plan = fs.plan_create_at(parent, name, 0o640).unwrap();
+    // Exercise the checked-create boundary on the ordinary native fixture.
+    plan.linear_entry = Some(LinearCreateEntry {
+        parent,
+        requested: name,
+    });
+
+    let (child, mut raw) = fs.buffered_inode_verified(&plan.buf, plan.ino).unwrap();
+    assert_eq!(child.size, 0);
+    Filesystem::patch_inode_size_and_blocks(&mut raw, 4096, 0).unwrap();
+    fs.finalize_inode_raw(plan.ino, child.generation, &mut raw)
+        .unwrap();
+    fs.buffer_write_inode(&mut plan.buf, plan.ino, &raw)
+        .unwrap();
+    let before = dev.bytes();
+    assert!(matches!(
+        fs.commit_create_in(&mut context, plan),
+        Err(Error::Corrupt(
+            "staged create child must be an empty regular file with one link"
+        ))
+    ));
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
 fn specimen(flavor: features::FsFlavor, bs: u32) -> (Arc<Device>, Filesystem, u32, Arc<Clock>) {
     let size = if bs == 1024 { 8 << 20 } else { 32 << 20 };
     let dev = Arc::new(Device {

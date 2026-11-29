@@ -241,6 +241,16 @@ impl Filesystem {
         self.prepare_create_buffer(&mut plan.buf)?;
         if let Some(entry) = plan.linear_entry {
             self.validate_linear_create_entries(context, entry.parent, entry.requested, &plan)?;
+            let (table_block, _) = bgd::locate_inode(&self.sb, &self.groups, plan.ino)?;
+            if !plan.buf.dirty.contains_key(&table_block) {
+                return Err(Error::Corrupt("staged create child inode is missing"));
+            }
+            let (child, _) = self.buffered_inode_verified(&plan.buf, plan.ino)?;
+            if !child.is_file() || child.size != 0 || child.blocks != 0 || child.links_count != 1 {
+                return Err(Error::Corrupt(
+                    "staged create child must be an empty regular file with one link",
+                ));
+            }
         }
         if !self.marked_not_clean.load(Ordering::SeqCst) {
             context.effect(|| self.mark_not_clean_once())?;
