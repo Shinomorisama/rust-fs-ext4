@@ -19,7 +19,8 @@ the parent generation and exact name from planning to validation,
 and use the completed plan's child inode. Run the check before
 any commit effects. Preserve the existing path for other shapes.
 Verify the focused native controls and the supported scope in the
-pinned Linux VM. Keep casefold writes blocked.
+pinned Linux VM. Check Stage 0 **46256651171** and full CI
+**46256651191** on `1ffab66`. Keep casefold writes blocked.
 [C ABI](../src/capi.rs) · [Checked recovery contract](CHECKED-RECOVERY.md)
 
 ### Exact staged directory-entry delta verified — 2026-11-29
@@ -56,6 +57,10 @@ full CI **46086465933**. Verified native and guest archives
 retain the exact 2,573 passing test names and one existing ignored
 test, and confirm both VMs stopped.
 [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46086465933)
+
+Stage 0 **46256651171** and full CI **46256651191** started on
+exact validator source `1ffab66`.
+[Current Stage 0](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46256651171) · [Current full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46256651191)
 
 ### Staged directory name substitution reproduced and refused — 2026-11-27
 
