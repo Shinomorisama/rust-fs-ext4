@@ -12,17 +12,60 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` (set 2026-11-29).** Verify guarded create source
-`ff9c24d` in the pinned Linux VM. Check the Stage 0 fixtures and
-create-emission jobs **141328744659** and **141328744685**, retain
-the `ownership-4096-64-true.checked-create.txt`
-report, and confirm the clean e2fsck verdict and exact child identity.
-Check full CI and checked-recovery CI on the same SHA and update the
-prior `1ffab66` run statuses. If the VM is still queued or running,
-use one bounded native control on the saved checksum-v3 image to
-exercise the counted-name create with non-UTF-8 bytes and verify the
-exact bytes after clean reopen. Keep casefold writes blocked.
+**Next `do next` (set 2026-11-29).** Close the pinned-VM evidence
+for guarded create source `ff9c24d`. Check Stage 0 fixtures
+**141328744659** and create-emission **141328744685**, retain
+`ownership-4096-64-true.checked-create.txt`, and confirm the clean
+e2fsck verdict and exact child identity. Check exact-source full
+CI **46257298553**. If the VM jobs are still running, use the
+saved checksum-v3 image to check one interruption before and one
+after the ordinary create's journal commit, using the existing
+durability-model fault device. Require the name to be absent
+before commit and to resolve to the exact child after commit.
+Keep casefold writes blocked.
 [C ABI](../src/capi.rs) · [Checked recovery contract](CHECKED-RECOVERY.md)
+
+### Counted create preserves non-UTF-8 bytes — 2026-11-29
+
+On `ff9c24d`, a scratch native control opened a disposable copy
+of the saved 16 MiB ownership image with a checksum-v3 journal.
+The Rust counted-name call `apply_create_at` used parent inode 33
+with its live generation and filename bytes `Counted-\xff-\xfe`.
+The staged plan carried the exact byte sequence. After checked
+release and reopen, those bytes appeared at inode 43 in the
+checksummed directory block 3601. The original entries stayed in
+order, the lossy Unicode spelling was absent, and a repeated
+create returned `AlreadyExists` with zero additional writes or
+flushes. Both runs passed and the input image hash held. No
+production changes were needed.
+
+The replay patch and run logs are in
+`casefold-evidence/checked-recovery-admission/guarded-create-counted/`.
+Apply `counted-create-probe.patch` to scratch source `ff9c24d` and
+use the same fixture variable and pinned Cargo runner as the
+earlier create probes. Run
+`cargo test --release --locked --lib checked_counted_create_retains_non_utf8_bytes_after_reopen -- --nocapture`.
+Patch SHA-256
+`2fa0fe25a50c30afe29b3dbc82569435015f498a994c0c500bb181c8e27de7ef`.
+
+Checked recovery **46257298545** passed on `ff9c24d`. Archive
+**15308731812** verified against its digest, all 20 ZIP members
+and all 149 source hashes. The archived Linux and checked
+images agree outside the filesystem superblock block. Both
+independent e2fsck reports passed all five phases and the cold
+payload matched. The damaged journal control recorded zero
+writes and flushes. The separate guarded-create fixtures,
+create-emission, and full CI jobs remained active.
+[Recovery archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46257298545/artifacts/15308731812) · [Current Stage 0](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46257298603)
+
+Previous `1ffab66` Stage 0 **46256651171** finished with 26 of
+27 jobs passing, including fixtures and create-emission. The
+verified capacity-reference archive **15308373287** shows that
+the harness failed to confirm the provisioning VM had stopped
+before running the oracle. The `ff9c24d` capacity-reference job
+**141328744553** passed. Previous full CI **46256651191** was
+still running.
+[Prior capacity archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46256651171/artifacts/15308373287) · [Passing capacity job](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46257298603/job/141328744553) · [Prior full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46256651191)
 
 ### Guarded create verifies the exact directory change — 2026-11-29
 
