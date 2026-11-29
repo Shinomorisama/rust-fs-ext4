@@ -235,10 +235,13 @@ impl Filesystem {
     fn commit_create_in(
         &self,
         context: &mut MountOperation<'_>,
-        mut plan: CreatePlan,
+        mut plan: CreatePlan<'_>,
     ) -> Result<u32> {
         self.check_chmod_context(context)?;
         self.prepare_create_buffer(&mut plan.buf)?;
+        if let Some(entry) = plan.linear_entry {
+            self.validate_linear_create_entries(context, entry.parent, entry.requested, &plan)?;
+        }
         if !self.marked_not_clean.load(Ordering::SeqCst) {
             context.effect(|| self.mark_not_clean_once())?;
         }
@@ -271,34 +274,19 @@ impl Filesystem {
         Ok(())
     }
 
-    #[cfg(test)]
     fn validate_linear_create_entries(
         &self,
         context: &MountOperation<'_>,
         parent: InodeRef,
         requested: &[u8],
-        plan: &CreatePlan,
+        plan: &CreatePlan<'_>,
     ) -> Result<()> {
-        use crate::inode::InodeFlags;
-
         self.check_chmod_context(context)?;
         let generation = parent.generation.ok_or(Error::Stale)?;
         let (before, _) = self.live_dir(parent)?;
-        crate::file_io::refuse_encrypted_names(&before)?;
-        let bs = self.sb.block_size();
-        if !self.csum.enabled
-            || self.sb.feature_incompat & features::Incompat::FILETYPE.bits() == 0
-            || before.size != u64::from(bs)
-            || before.has_inline_data()
-            || !before.has_extents()
-            || before.flags & InodeFlags::INDEX.bits() != 0
-        {
-            return Err(Error::Unsupported("staged create directory profile"));
-        }
-        let extent = crate::extent::ExtentHeader::parse(&before.block)?;
-        if extent.depth != 0 || extent.entries != 1 {
-            return Err(Error::Unsupported("staged create directory map"));
-        }
+        let block = self
+            .linear_create_data_block(&before)?
+            .ok_or(Error::Unsupported("staged create directory profile"))?;
         let (after, _) = self.buffered_inode_verified(&plan.buf, parent.ino)?;
         if !after.is_dir()
             || after.generation != generation
@@ -312,16 +300,11 @@ impl Filesystem {
                 "staged create changed parent identity or storage",
             ));
         }
-        let block = self
-            .map_inode_logical(&before, 0)?
-            .ok_or(Error::CorruptDirEntry(
-                "staged create directory block is unmapped",
-            ))?;
         let staged = plan
             .buf
             .dirty
             .get(&block)
-            .filter(|bytes| bytes.len() == bs as usize)
+            .filter(|bytes| bytes.len() == self.sb.block_size() as usize)
             .ok_or(Error::CorruptDirEntry(
                 "staged create directory block is absent or short",
             ))?;

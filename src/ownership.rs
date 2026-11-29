@@ -754,8 +754,42 @@ mod needs_host {
                     assert!(live.try_enter_operation().is_err());
                     assert!(live.journal.as_ref().unwrap().try_lock().is_ok());
                     drop(held);
+
+                    let path = "/directory/Checked-É";
+                    let parent = live.lookup_path_bytes(b"/directory").unwrap();
+                    let before = live.stat_ino(parent).unwrap();
+                    assert_eq!(before.size, u64::from(bs));
+                    let child = live.apply_create(path, 0o640).unwrap();
                     live.finish().unwrap();
-                    assert_e2fsck_clean(working.to_str().unwrap(), "Linux checked ownership");
+                    let reopened =
+                        Filesystem::mount_lazy(Arc::new(FileDevice::open_path(&working).unwrap()))
+                            .unwrap();
+                    assert_eq!(reopened.lookup_path_bytes(path.as_bytes()).unwrap(), child);
+                    let inode = reopened.stat_ino(child).unwrap();
+                    assert!(inode.is_file());
+                    assert_eq!(
+                        (inode.size, inode.blocks, inode.mode & 0o777),
+                        (0, 0, 0o640)
+                    );
+                    let after = reopened.stat_ino(parent).unwrap();
+                    assert_eq!(
+                        (after.generation, after.size, after.block),
+                        (before.generation, before.size, before.block)
+                    );
+                    drop(reopened);
+                    assert_e2fsck_clean(
+                        working.to_str().unwrap(),
+                        "Linux checked ownership and create",
+                    );
+                    let observed = oracle("debugfs")
+                        .args(["-R", &format!("stat {path}")])
+                        .arg(&working)
+                        .output();
+                    assert!(observed.status.success());
+                    let report = String::from_utf8(observed.stdout).unwrap();
+                    let identity = format!("Inode: {child}   Type: regular");
+                    assert!(report.starts_with(&identity), "{report}");
+                    std::fs::write(base.with_extension("checked-create.txt"), report).unwrap();
                     let device = Arc::new(FileDevice::open_path_rw(&working).unwrap());
                     crate::journal_apply::write_needs_recovery(device.as_ref(), true).unwrap();
                     let unmanaged = Filesystem::mount_lazy(device).unwrap();

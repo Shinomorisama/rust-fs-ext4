@@ -41,9 +41,16 @@ struct MkdirPlan {
 }
 
 /// Completed regular-file creation, separate from shared partial inode setup.
-struct CreatePlan {
+struct CreatePlan<'name> {
     ino: u32,
     buf: BlockBuffer,
+    linear_entry: Option<LinearCreateEntry<'name>>,
+}
+
+#[derive(Clone, Copy)]
+struct LinearCreateEntry<'name> {
+    parent: InodeRef,
+    requested: &'name [u8],
 }
 
 /// Completed hard-link staging for an existing live target and all parent edits.
@@ -5486,7 +5493,37 @@ impl Filesystem {
         self.guarded_create_from(dir, name, mode)
     }
 
-    fn plan_create_at(&self, dir: InodeRef, name: &[u8], mode: u16) -> Result<CreatePlan> {
+    /// Existing directory block covered by the checked-create entry validator.
+    fn linear_create_data_block(&self, inode: &Inode) -> Result<Option<u64>> {
+        use crate::inode::InodeFlags;
+
+        let bs = self.sb.block_size();
+        let incompat = features::Incompat::from_bits_retain(self.sb.feature_incompat);
+        if bs != 4096
+            || self.sb.desc_size != 64
+            || !self.csum.enabled
+            || !incompat.contains(features::Incompat::FILETYPE)
+            || incompat.contains(features::Incompat::CASEFOLD)
+            || inode.size != u64::from(bs)
+            || inode.has_inline_data()
+            || !inode.has_extents()
+            || inode.flags & (InodeFlags::INDEX | InodeFlags::ENCRYPT).bits() != 0
+        {
+            return Ok(None);
+        }
+        let extent = crate::extent::ExtentHeader::parse(&inode.block)?;
+        if extent.depth != 0 || extent.entries != 1 {
+            return Ok(None);
+        }
+        self.map_inode_logical(inode, 0)
+    }
+
+    fn plan_create_at<'name>(
+        &self,
+        dir: InodeRef,
+        name: &'name [u8],
+        mode: u16,
+    ) -> Result<CreatePlan<'name>> {
         let NewInodePlan {
             new_ino,
             parent_ino,
@@ -5498,7 +5535,7 @@ impl Filesystem {
         self.buffer_write_inode(&mut buf, new_ino, &raw)?;
 
         // Keep all allocation, entry and parent-growth edits in one buffer.
-        match self.buffer_add_dir_entry_inplace(
+        let in_place = match self.buffer_add_dir_entry_inplace(
             &mut buf,
             parent_ino,
             &parent_inode,
@@ -5506,7 +5543,7 @@ impl Filesystem {
             new_ino,
             crate::dir::DirEntryType::RegFile,
         ) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(Error::OutOfBounds) => {
                 // Parent dir is full → grow it in the same transaction as
                 // the inode allocation.
@@ -5517,9 +5554,10 @@ impl Filesystem {
                     new_ino,
                     crate::dir::DirEntryType::RegFile,
                 )?;
+                false
             }
             Err(e) => return Err(e),
-        }
+        };
         // Insertion may convert/grow the parent or share the child's table
         // block. Patch the latest staged inode, never the original snapshot.
         let (parent_now, mut parent_raw) = self.buffered_inode_verified(&buf, parent_ino)?;
@@ -5529,7 +5567,22 @@ impl Filesystem {
         set_inode_time(&mut parent_raw, InodeTime::Ctime, now);
         self.finalize_inode_raw(parent_ino, parent_now.generation, &mut parent_raw)?;
         self.buffer_write_inode(&mut buf, parent_ino, &parent_raw)?;
-        Ok(CreatePlan { ino: new_ino, buf })
+        let mut linear_entry = None;
+        if self.managed_recovery && in_place {
+            if let Some(block) = self.linear_create_data_block(&parent_inode)? {
+                if crate::dir::has_csum_tail(&self.read_block(block)?) {
+                    linear_entry = Some(LinearCreateEntry {
+                        parent: InodeRef::new(parent_ino, parent_inode.generation),
+                        requested: name,
+                    });
+                }
+            }
+        }
+        Ok(CreatePlan {
+            ino: new_ino,
+            buf,
+            linear_entry,
+        })
     }
 
     /// Create a special file (FIFO, socket, char device, block device).

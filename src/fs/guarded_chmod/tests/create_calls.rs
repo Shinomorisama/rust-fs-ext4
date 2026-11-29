@@ -10,19 +10,25 @@ const STAMP: i64 = 1_700_000_100;
 #[test]
 fn linear_create_entry_validation_rejects_wrong_inode_and_peer_change() {
     let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
-    let context = fs.chmod_operation().unwrap();
+    let mut context = fs.chmod_operation().unwrap();
     let stamp = context.operation.stamp().unwrap();
     let inode = fs.read_inode_verified(parent).unwrap().0;
     let parent = InodeRef::new(parent, inode.generation);
     let block = fs.map_inode_logical(&inode, 0).unwrap().unwrap();
     let word = b"exact-child";
     let mut plan = fs.plan_create_at(parent, word, 0o640).unwrap();
+    assert!(plan.linear_entry.is_none());
+    let entry = LinearCreateEntry {
+        parent,
+        requested: word,
+    };
+    // Bind the request explicitly on this unjournalled fixture so the
+    // altered plans exercise the real commit boundary.
+    plan.linear_entry = Some(entry);
     fs.prepare_create_buffer(&mut plan.buf).unwrap();
     fs.validate_linear_create_entries(&context, parent, word, &plan)
         .unwrap();
     let before = dev.bytes();
-    let clean = plan.buf.dirty[&block].clone();
-
     let staged = plan.buf.dirty.get_mut(&block).unwrap();
     let at = staged
         .windows(word.len())
@@ -36,12 +42,13 @@ fn linear_create_entry_validation_rejects_wrong_inode_and_peer_change() {
         .patch_dir_entry_tail(parent.ino, inode.generation, staged));
     let mismatch = "staged create entries differ from its request";
     assert!(matches!(
-        fs.validate_linear_create_entries(&context, parent, word, &plan),
+        fs.commit_create_in(&mut context, plan),
         Err(Error::CorruptDirEntry(message)) if message == mismatch
     ));
 
+    let mut plan = fs.plan_create_at(parent, word, 0o640).unwrap();
+    plan.linear_entry = Some(entry);
     let staged = plan.buf.dirty.get_mut(&block).unwrap();
-    staged.copy_from_slice(&clean);
     let at = staged
         .windows(b"link".len())
         .position(|bytes| bytes == b"link")
@@ -51,7 +58,7 @@ fn linear_create_entry_validation_rejects_wrong_inode_and_peer_change() {
         .csum
         .patch_dir_entry_tail(parent.ino, inode.generation, staged));
     assert!(matches!(
-        fs.validate_linear_create_entries(&context, parent, word, &plan),
+        fs.commit_create_in(&mut context, plan),
         Err(Error::CorruptDirEntry(message)) if message == mismatch
     ));
     context.operation.check(stamp).unwrap();
@@ -1931,8 +1938,15 @@ fn constructed(flavor: features::FsFlavor, bs: u32) {
         block[2048] = 0x5a;
     }
     // Constructed trusted staging isolates the actual create boundary's SB rule.
-    fs.commit_create_in(&mut context, CreatePlan { ino: 0, buf })
-        .unwrap();
+    fs.commit_create_in(
+        &mut context,
+        CreatePlan {
+            ino: 0,
+            buf,
+            linear_entry: None,
+        },
+    )
+    .unwrap();
     assert_eq!(counters(&dev), (before.0 - 1, before.1 - 1));
     assert_eq!(
         state(&dev) & !crate::superblock::EXT4_VALID_FS,
@@ -1997,7 +2011,8 @@ fn create_foreign_context_and_malformed_superblocks_refuse_before_callbacks() {
                 &mut foreign,
                 CreatePlan {
                     ino: 0,
-                    buf: BlockBuffer::new(bs)
+                    buf: BlockBuffer::new(bs),
+                    linear_entry: None
                 }
             ),
             Err(Error::Stale)
@@ -2012,7 +2027,8 @@ fn create_foreign_context_and_malformed_superblocks_refuse_before_callbacks() {
                 &mut context,
                 CreatePlan {
                     ino: 0,
-                    buf: BlockBuffer::new(bs)
+                    buf: BlockBuffer::new(bs),
+                    linear_entry: None
                 }
             ),
             Err(Error::Corrupt(_))
@@ -2027,7 +2043,14 @@ fn create_foreign_context_and_malformed_superblocks_refuse_before_callbacks() {
             let mut buf = BlockBuffer::new(bs);
             buf.put(crate::superblock::SUPERBLOCK_OFFSET / u64::from(bs), bytes);
             assert!(matches!(
-                fs.commit_create_in(&mut context, CreatePlan { ino: 0, buf }),
+                fs.commit_create_in(
+                    &mut context,
+                    CreatePlan {
+                        ino: 0,
+                        buf,
+                        linear_entry: None,
+                    }
+                ),
                 Err(Error::Corrupt(_))
             ));
             assert_eq!(context.operation.status(), status);
