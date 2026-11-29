@@ -12,15 +12,50 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` (set 2026-11-27).** Implement a private check for
-the exact directory-entry change in one non-growing regular-file
-create plan. Bind the requested bytes, parent identity, and allocated
-child to the completed plan. Compare the base directory entries with
-the staged entries so exactly one requested regular-file entry may
-be added. Use the saved positive and substituted-name controls and
-add a wrong-child control. Run before device effects on the ordinary
-fixture. Keep casefold writes blocked and check full CI **46086465933**.
+**Next `do next` (set 2026-11-29).** Bring the private directory
+delta check into the guarded pre-commit path for an ordinary checked
+create with the verified single-block linear parent shape. Carry
+the parent generation and exact name from planning to validation,
+and use the completed plan's child inode. Run the check before
+any commit effects. Preserve the existing path for other shapes.
+Verify the focused native controls and the supported scope in the
+pinned Linux VM. Keep casefold writes blocked.
 [C ABI](../src/capi.rs) · [Checked recovery contract](CHECKED-RECOVERY.md)
+
+### Exact staged directory-entry delta verified — 2026-11-29
+
+The private test-build validator uses the current mount operation,
+parent inode and generation, requested bytes and the completed
+plan's child inode. It checks the parent identity and extent map,
+then reads both checksummed directory blocks. Removing the one
+requested regular-file entry from the staged list must leave every
+original entry in order. This checkpoint exercises the validator
+before any commit effects.
+
+On the saved ordinary checksum-v3 image, the validator accepted
+`Plan-É` for inode 43. It refused the checksummed `Plan-Ö`
+substitution and a checksummed `Plan-É` entry redirected to
+existing inode 12. Both altered plans still return the generic
+owner scan's same 38 inode records and 36 block-range claims.
+The observed operation stamp and live bytes match the starting
+view. The control ran twice with zero writes and flushes before
+release, which restored the clean in-memory image.
+
+The active native test also verifies refusal when the requested
+entry is correct and a pre-existing entry changes. All **82**
+create controls passed, including the new test. Clippy with the
+test targets passed. The saved-image control uses three diagnostic
+patches in order with the same fixture and command as before.
+The third patch SHA-256 is
+`364e9cc564de16e77ff6a80e8adb6521c17f6e848846d05f0a421b7728670567`.
+[Validator](../src/fs/guarded_chmod.rs) · [Original plan](CHECKED-CREATE-PLAN-PROBE.patch) · [Name substitution](CHECKED-CREATE-NAME-PROBE.patch) · [Exact delta diagnostic](CHECKED-CREATE-DELTA-PROBE.patch)
+
+The borrowed-context source `a6e9862` passed all 11 jobs in
+full CI **46086465933**. Verified native and guest archives
+**15241172439** and **15242056295** match their run and source,
+retain the exact 2,573 passing test names and one existing ignored
+test, and confirm both VMs stopped.
+[Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/46086465933)
 
 ### Staged directory name substitution reproduced and refused — 2026-11-27
 

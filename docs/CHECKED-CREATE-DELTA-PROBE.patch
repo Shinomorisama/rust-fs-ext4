@@ -1,0 +1,115 @@
+diff --git a/src/fs/guarded_chmod/tests/create_calls.rs b/src/fs/guarded_chmod/tests/create_calls.rs
+index 5cac4a1..6da8203 100644
+--- a/src/fs/guarded_chmod/tests/create_calls.rs
++++ b/src/fs/guarded_chmod/tests/create_calls.rs
+@@ -2368,36 +2368,9 @@ fn precommit_create_keeps_parent_storage_and_allocates_only_empty_inode() {
+         staged.charged_reads
+     );
+
+-    let verify_requested_entry = |block: &[u8]| -> Result<()> {
+-        if !fs.csum.enabled || !crate::dir::has_csum_tail(block) {
+-            return Err(Error::BadChecksum {
+-                what: "directory block",
+-            });
+-        }
+-        let entries = crate::dir::parse_block_verified(
+-            block,
+-            true,
+-            parent,
+-            parent_before.generation,
+-            &fs.csum,
+-        )?;
+-        let mut candidates = entries
+-            .iter()
+-            .filter(|entry| entry.name == name || entry.inode == plan.ino);
+-        if candidates.next().is_some_and(|entry| {
+-            entry.name == name
+-                && entry.inode == plan.ino
+-                && entry.file_type == crate::dir::DirEntryType::RegFile
+-        }) && candidates.next().is_none()
+-        {
+-            Ok(())
+-        } else {
+-            Err(Error::CorruptDirEntry(
+-                "staged create entry differs from its request",
+-            ))
+-        }
+-    };
+-    verify_requested_entry(directory_after).expect("the original plan matches the request");
++    let parent = InodeRef::new(parent, parent_before.generation);
++    fs.validate_linear_create_entries(&context, parent, name, &plan)
++        .expect("the original plan adds exactly the requested entry");
+
+     let replacement = "Plan-Ö".as_bytes();
+     assert_ne!(replacement, name);
+@@ -2419,7 +2392,7 @@ fn precommit_create_keeps_parent_storage_and_allocates_only_empty_inode() {
+     changed[offset..end].copy_from_slice(replacement);
+     assert!(fs
+         .csum
+-        .patch_dir_entry_tail(parent, parent_before.generation, changed));
++        .patch_dir_entry_tail(parent.ino, parent_before.generation, changed));
+     assert_eq!(changed[..offset], directory_after[..offset]);
+     let checksum = changed.len() - 4;
+     assert_eq!(changed[end..checksum], directory_after[end..checksum]);
+@@ -2429,18 +2402,56 @@ fn precommit_create_keeps_parent_storage_and_allocates_only_empty_inode() {
+         Some((plan.ino, crate::dir::DirEntryType::RegFile))
+     );
+     assert_eq!(renamed_entries, entries(&directory_before));
++
++    let substituted = CreatePlan {
++        ino: plan.ino,
++        buf: substituted,
++    };
++    const DELTA: &str = "staged create entries differ from its request";
+     assert!(matches!(
+-        verify_requested_entry(changed),
+-        Err(Error::CorruptDirEntry(
+-            "staged create entry differs from its request"
+-        ))
++        fs.validate_linear_create_entries(&context, parent, name, &substituted),
++        Err(Error::CorruptDirEntry(message)) if message == DELTA
+     ));
+
+-    let changed_owners = build_in_operation(&fs, &substituted, limits, &context.operation).unwrap();
++    let changed_owners =
++        build_in_operation(&fs, &substituted.buf, limits, &context.operation).unwrap();
+     assert_eq!(changed_owners.inodes, staged.inodes);
+     assert_eq!(changed_owners.claims, staged.claims);
+     assert_eq!(changed_owners.charged_reads, staged.charged_reads);
+     assert_eq!(changed_owners.tree_records, staged.tree_records);
++
++    let wrong_child = fs.lookup_path_bytes(b"/large").unwrap();
++    assert_ne!(wrong_child, plan.ino);
++    let mut wrong = CreatePlan {
++        ino: plan.ino,
++        buf: BlockBuffer {
++            dirty: plan.buf.dirty.clone(),
++            uninit_cleared: plan.buf.uninit_cleared.clone(),
++        },
++    };
++    let changed = wrong.buf.dirty.get_mut(&parent_data).unwrap();
++    changed[offset - 8..offset - 4].copy_from_slice(&wrong_child.to_le_bytes());
++    assert!(fs
++        .csum
++        .patch_dir_entry_tail(parent.ino, parent_before.generation, changed));
++    let mut wrong_entries = entries(changed);
++    assert_eq!(
++        wrong_entries.remove(name),
++        Some((wrong_child, crate::dir::DirEntryType::RegFile))
++    );
++    assert_eq!(wrong_entries, entries(&directory_before));
++    let wrong_owners = build_in_operation(&fs, &wrong.buf, limits, &context.operation).unwrap();
++    assert_eq!(wrong_owners.inodes, staged.inodes);
++    assert_eq!(wrong_owners.claims, staged.claims);
++    assert!(matches!(
++        fs.validate_linear_create_entries(&context, parent, name, &wrong),
++        Err(Error::CorruptDirEntry(message)) if message == DELTA
++    ));
++    eprintln!(
++        "wrong-child control: valid Plan-É entry for inode {wrong_child} refused, expected {}",
++        plan.ino
++    );
++
+     assert_eq!(dev.counts()[1..3], [0, 0]);
+     assert!(dev.bytes() == live_bytes);
+     context.operation.check(stamp).unwrap();

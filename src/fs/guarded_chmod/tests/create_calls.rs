@@ -7,6 +7,58 @@ use std::ffi::CString;
 const NAME: &str = "user.audit";
 const STAMP: i64 = 1_700_000_100;
 
+#[test]
+fn linear_create_entry_validation_rejects_wrong_inode_and_peer_change() {
+    let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
+    let context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let inode = fs.read_inode_verified(parent).unwrap().0;
+    let parent = InodeRef::new(parent, inode.generation);
+    let block = fs.map_inode_logical(&inode, 0).unwrap().unwrap();
+    let word = b"exact-child";
+    let mut plan = fs.plan_create_at(parent, word, 0o640).unwrap();
+    fs.prepare_create_buffer(&mut plan.buf).unwrap();
+    fs.validate_linear_create_entries(&context, parent, word, &plan)
+        .unwrap();
+    let before = dev.bytes();
+    let clean = plan.buf.dirty[&block].clone();
+
+    let staged = plan.buf.dirty.get_mut(&block).unwrap();
+    let at = staged
+        .windows(word.len())
+        .position(|bytes| bytes == word)
+        .unwrap();
+    let peer = fs.lookup_path_bytes(b"/ascii").unwrap();
+    assert_ne!(peer, plan.ino);
+    staged[at - 8..at - 4].copy_from_slice(&peer.to_le_bytes());
+    assert!(fs
+        .csum
+        .patch_dir_entry_tail(parent.ino, inode.generation, staged));
+    let mismatch = "staged create entries differ from its request";
+    assert!(matches!(
+        fs.validate_linear_create_entries(&context, parent, word, &plan),
+        Err(Error::CorruptDirEntry(message)) if message == mismatch
+    ));
+
+    let staged = plan.buf.dirty.get_mut(&block).unwrap();
+    staged.copy_from_slice(&clean);
+    let at = staged
+        .windows(b"link".len())
+        .position(|bytes| bytes == b"link")
+        .unwrap();
+    staged[at..at + 4].copy_from_slice(b"liNk");
+    assert!(fs
+        .csum
+        .patch_dir_entry_tail(parent.ino, inode.generation, staged));
+    assert!(matches!(
+        fs.validate_linear_create_entries(&context, parent, word, &plan),
+        Err(Error::CorruptDirEntry(message)) if message == mismatch
+    ));
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
 fn specimen(flavor: features::FsFlavor, bs: u32) -> (Arc<Device>, Filesystem, u32, Arc<Clock>) {
     let size = if bs == 1024 { 8 << 20 } else { 32 << 20 };
     let dev = Arc::new(Device {

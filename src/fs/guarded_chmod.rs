@@ -271,6 +271,99 @@ impl Filesystem {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn validate_linear_create_entries(
+        &self,
+        context: &MountOperation<'_>,
+        parent: InodeRef,
+        requested: &[u8],
+        plan: &CreatePlan,
+    ) -> Result<()> {
+        use crate::inode::InodeFlags;
+
+        self.check_chmod_context(context)?;
+        let generation = parent.generation.ok_or(Error::Stale)?;
+        let (before, _) = self.live_dir(parent)?;
+        crate::file_io::refuse_encrypted_names(&before)?;
+        let bs = self.sb.block_size();
+        if !self.csum.enabled
+            || self.sb.feature_incompat & features::Incompat::FILETYPE.bits() == 0
+            || before.size != u64::from(bs)
+            || before.has_inline_data()
+            || !before.has_extents()
+            || before.flags & InodeFlags::INDEX.bits() != 0
+        {
+            return Err(Error::Unsupported("staged create directory profile"));
+        }
+        let extent = crate::extent::ExtentHeader::parse(&before.block)?;
+        if extent.depth != 0 || extent.entries != 1 {
+            return Err(Error::Unsupported("staged create directory map"));
+        }
+        let (after, _) = self.buffered_inode_verified(&plan.buf, parent.ino)?;
+        if !after.is_dir()
+            || after.generation != generation
+            || after.size != before.size
+            || after.block != before.block
+            || after.flags != before.flags
+            || after.blocks != before.blocks
+            || after.links_count != before.links_count
+        {
+            return Err(Error::CorruptDirEntry(
+                "staged create changed parent identity or storage",
+            ));
+        }
+        let block = self
+            .map_inode_logical(&before, 0)?
+            .ok_or(Error::CorruptDirEntry(
+                "staged create directory block is unmapped",
+            ))?;
+        let staged = plan
+            .buf
+            .dirty
+            .get(&block)
+            .filter(|bytes| bytes.len() == bs as usize)
+            .ok_or(Error::CorruptDirEntry(
+                "staged create directory block is absent or short",
+            ))?;
+        let read_entries = |bytes: &[u8]| {
+            if !crate::dir::has_csum_tail(bytes) {
+                return Err(Error::BadChecksum {
+                    what: "directory block",
+                });
+            }
+            crate::dir::parse_block_verified(bytes, true, parent.ino, generation, &self.csum)
+        };
+        let base = read_entries(&self.read_block(block)?)?;
+        let mut prepared = read_entries(staged)?;
+        const MISMATCH: Error =
+            Error::CorruptDirEntry("staged create entries differ from its request");
+        if base
+            .iter()
+            .any(|entry| entry.name == requested || entry.inode == plan.ino)
+        {
+            return Err(MISMATCH);
+        }
+        let added = prepared
+            .iter()
+            .position(|entry| {
+                entry.name == requested
+                    && entry.inode == plan.ino
+                    && entry.file_type == crate::dir::DirEntryType::RegFile
+            })
+            .ok_or(MISMATCH)?;
+        prepared.remove(added);
+        if !base
+            .iter()
+            .map(|e| (e.inode, e.name.as_slice(), e.file_type))
+            .eq(prepared
+                .iter()
+                .map(|e| (e.inode, e.name.as_slice(), e.file_type)))
+        {
+            return Err(MISMATCH);
+        }
+        Ok(())
+    }
+
     pub(super) fn guarded_mkdir_bytes(&self, path: &[u8], mode: u16) -> Result<u32> {
         let mut context = self.chmod_operation()?;
         self.mkdir_bytes_in(&mut context, path, mode)
