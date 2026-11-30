@@ -254,22 +254,50 @@ impl Filesystem {
             // The verified inode lookup above bounds the child number and its group.
             let ipg = self.sb.inodes_per_group;
             let index = plan.ino - 1;
-            let group = &self.groups[(index / ipg) as usize];
+            let group = index / ipg;
             let bitmap = plan
                 .buf
                 .dirty
-                .get(&group.inode_bitmap)
+                .get(&self.groups[group as usize].inode_bitmap)
                 .filter(|bytes| bytes.len() == self.sb.block_size() as usize)
                 .ok_or(Error::Corrupt("staged create inode bitmap shape"))?;
             if !crate::alloc::bit_is_set(bitmap, index % ipg) {
                 return Err(Error::Corrupt("staged create child inode is unallocated"));
             }
+            self.validate_create_group_debit(&plan.buf, group)?;
         }
         if !self.marked_not_clean.load(Ordering::SeqCst) {
             context.effect(|| self.mark_not_clean_once())?;
         }
         context.effect(|| self.commit_block_buffer(plan.buf))?;
         Ok(plan.ino)
+    }
+
+    fn validate_create_group_debit(&self, buf: &BlockBuffer, group: u32) -> Result<()> {
+        let (block, offset) = self.sb.descriptor_location(u64::from(group));
+        let staged = buf
+            .dirty
+            .get(&block)
+            .filter(|bytes| bytes.len() == self.sb.block_size() as usize)
+            .ok_or(Error::Corrupt("staged create group descriptor block shape"))?;
+        let desc_size = self.sb.desc_size;
+        let free_inodes = |bytes: &[u8]| {
+            let raw = bytes
+                .get(offset..offset + usize::from(desc_size))
+                .ok_or(Error::Corrupt("create group descriptor outside block"))?;
+            if !self.csum.verify_bgd(group, raw, desc_size) {
+                return Err(Error::BadChecksum {
+                    what: "block group descriptor",
+                });
+            }
+            Ok(BlockGroupDescriptor::parse(raw, desc_size)?.free_inodes_count)
+        };
+        let current = free_inodes(&self.read_block(block)?)?;
+        let staged = free_inodes(staged)?;
+        if current.checked_sub(1) != Some(staged) {
+            return Err(Error::Corrupt("staged create group inode debit"));
+        }
+        Ok(())
     }
 
     fn prepare_create_buffer(&self, buf: &mut BlockBuffer) -> Result<()> {

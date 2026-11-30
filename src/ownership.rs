@@ -760,11 +760,21 @@ mod needs_host {
                     let before = live.stat_ino(parent).unwrap();
                     assert_eq!(before.size, u64::from(bs));
                     let child = live.apply_create(path, 0o640).unwrap();
+                    let second = live
+                        .apply_create_at(parent, b"Checked-again", 0o640)
+                        .unwrap();
+                    assert_ne!(child, second);
+                    let ipg = live.sb.inodes_per_group;
+                    assert_eq!((child - 1) / ipg, (second - 1) / ipg);
                     live.finish().unwrap();
                     let reopened =
                         Filesystem::mount_lazy(Arc::new(FileDevice::open_path(&working).unwrap()))
                             .unwrap();
                     assert_eq!(reopened.lookup_path_bytes(path.as_bytes()).unwrap(), child);
+                    assert_eq!(
+                        reopened.lookup_at(parent, b"Checked-again").unwrap(),
+                        second
+                    );
                     let inode = reopened.stat_ino(child).unwrap();
                     assert!(inode.is_file());
                     assert_eq!(

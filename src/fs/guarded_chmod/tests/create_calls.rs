@@ -140,6 +140,33 @@ fn linear_create_rejects_allocation_for_a_different_inode() {
     assert!(dev.bytes() == before);
 }
 
+#[test]
+fn linear_create_rejects_missing_group_inode_debit() {
+    let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
+    let mut context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let inode = fs.read_inode_verified(parent).unwrap().0;
+    let parent = InodeRef::new(parent, inode.generation);
+    let name = b"debited-child";
+    let mut plan = fs.plan_create_at(parent, name, 0o640).unwrap();
+    plan.linear_entry = Some(LinearCreateEntry {
+        parent,
+        requested: name,
+    });
+
+    let group = ((plan.ino - 1) / fs.sb.inodes_per_group) as usize;
+    fs.buffer_patch_bgd_counters(&mut plan.buf, group, 0, 1, 0)
+        .unwrap();
+    let before = dev.bytes();
+    assert!(matches!(
+        fs.commit_create_in(&mut context, plan),
+        Err(Error::Corrupt("staged create group inode debit"))
+    ));
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
 fn specimen(flavor: features::FsFlavor, bs: u32) -> (Arc<Device>, Filesystem, u32, Arc<Clock>) {
     let size = if bs == 1024 { 8 << 20 } else { 32 << 20 };
     let dev = Arc::new(Device {
