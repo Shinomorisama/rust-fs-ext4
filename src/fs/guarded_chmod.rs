@@ -251,6 +251,19 @@ impl Filesystem {
                     "staged create child must be an empty regular file with one link",
                 ));
             }
+            // The verified inode lookup above bounds the child number and its group.
+            let ipg = self.sb.inodes_per_group;
+            let index = plan.ino - 1;
+            let group = &self.groups[(index / ipg) as usize];
+            let bitmap = plan
+                .buf
+                .dirty
+                .get(&group.inode_bitmap)
+                .filter(|bytes| bytes.len() == self.sb.block_size() as usize)
+                .ok_or(Error::Corrupt("staged create inode bitmap shape"))?;
+            if !crate::alloc::bit_is_set(bitmap, index % ipg) {
+                return Err(Error::Corrupt("staged create child inode is unallocated"));
+            }
         }
         if !self.marked_not_clean.load(Ordering::SeqCst) {
             context.effect(|| self.mark_not_clean_once())?;

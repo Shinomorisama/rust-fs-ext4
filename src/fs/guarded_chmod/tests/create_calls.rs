@@ -100,6 +100,46 @@ fn linear_create_rejects_nonempty_staged_child_before_effects() {
     assert!(dev.bytes() == before);
 }
 
+#[test]
+fn linear_create_rejects_allocation_for_a_different_inode() {
+    let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
+    let mut context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let inode = fs.read_inode_verified(parent).unwrap().0;
+    let parent = InodeRef::new(parent, inode.generation);
+    let name = b"allocated-child";
+    let mut plan = fs.plan_create_at(parent, name, 0o640).unwrap();
+    // Bind the checked-create intent on this ordinary native fixture.
+    plan.linear_entry = Some(LinearCreateEntry {
+        parent,
+        requested: name,
+    });
+
+    let ipg = fs.sb.inodes_per_group;
+    let group = ((plan.ino - 1) / ipg) as usize;
+    let bit = (plan.ino - 1) % ipg;
+    let bitmap = plan
+        .buf
+        .dirty
+        .get_mut(&fs.groups[group].inode_bitmap)
+        .unwrap();
+    assert!(crate::alloc::bit_is_set(bitmap, bit));
+    let other = crate::alloc::find_first_free(bitmap, 0, ipg).unwrap();
+    bitmap[(bit / 8) as usize] &= !(1 << (bit % 8));
+    bitmap[(other / 8) as usize] |= 1 << (other % 8);
+    fs.buffer_refresh_bitmap_csum(&mut plan.buf, group, true)
+        .unwrap();
+
+    let before = dev.bytes();
+    assert!(matches!(
+        fs.commit_create_in(&mut context, plan),
+        Err(Error::Corrupt("staged create child inode is unallocated"))
+    ));
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
 fn specimen(flavor: features::FsFlavor, bs: u32) -> (Arc<Device>, Filesystem, u32, Arc<Clock>) {
     let size = if bs == 1024 { 8 << 20 } else { 32 << 20 };
     let dev = Arc::new(Device {
