@@ -167,6 +167,43 @@ fn linear_create_rejects_missing_group_inode_debit() {
     assert!(dev.bytes() == before);
 }
 
+#[test]
+fn linear_create_rejects_invalid_superblock_debit_and_checksum() {
+    let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
+    let mut context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let inode = fs.read_inode_verified(parent).unwrap().0;
+    let parent = InodeRef::new(parent, inode.generation);
+    let name = b"debited-child";
+    let create_plan = || {
+        let mut plan = fs.plan_create_at(parent, name, 0o640).unwrap();
+        plan.linear_entry = Some(LinearCreateEntry {
+            parent,
+            requested: name,
+        });
+        plan
+    };
+    let before = dev.bytes();
+
+    let mut plan = create_plan();
+    fs.buffer_patch_sb_counters(&mut plan.buf, 0, 1).unwrap();
+    assert!(matches!(
+        fs.commit_create_in(&mut context, plan),
+        Err(Error::Corrupt("staged create superblock inode debit"))
+    ));
+
+    let mut plan = create_plan();
+    let block = plan.buf.dirty.get_mut(&0).unwrap();
+    block[crate::superblock::SUPERBLOCK_OFFSET as usize + 0x3fc] ^= 1;
+    assert!(matches!(
+        fs.commit_create_in(&mut context, plan),
+        Err(Error::BadChecksum { what: "superblock" })
+    ));
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
 fn specimen(flavor: features::FsFlavor, bs: u32) -> (Arc<Device>, Filesystem, u32, Arc<Clock>) {
     let size = if bs == 1024 { 8 << 20 } else { 32 << 20 };
     let dev = Arc::new(Device {

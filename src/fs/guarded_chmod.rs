@@ -238,8 +238,8 @@ impl Filesystem {
         mut plan: CreatePlan<'_>,
     ) -> Result<u32> {
         self.check_chmod_context(context)?;
-        self.prepare_create_buffer(&mut plan.buf)?;
         if let Some(entry) = plan.linear_entry {
+            self.validate_create_superblock_debit(&plan.buf)?;
             self.validate_linear_create_entries(context, entry.parent, entry.requested, &plan)?;
             let (table_block, _) = bgd::locate_inode(&self.sb, &self.groups, plan.ino)?;
             if !plan.buf.dirty.contains_key(&table_block) {
@@ -266,6 +266,7 @@ impl Filesystem {
             }
             self.validate_create_group_debit(&plan.buf, group)?;
         }
+        self.prepare_create_buffer(&mut plan.buf)?;
         if !self.marked_not_clean.load(Ordering::SeqCst) {
             context.effect(|| self.mark_not_clean_once())?;
         }
@@ -296,6 +297,35 @@ impl Filesystem {
         let staged = free_inodes(staged)?;
         if current.checked_sub(1) != Some(staged) {
             return Err(Error::Corrupt("staged create group inode debit"));
+        }
+        Ok(())
+    }
+
+    /// Verify the staged checksum before commit preparation updates it.
+    fn validate_create_superblock_debit(&self, buf: &BlockBuffer) -> Result<()> {
+        use crate::superblock::{SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE};
+
+        let bs = u64::from(self.sb.block_size());
+        let block = SUPERBLOCK_OFFSET / bs;
+        let start = (SUPERBLOCK_OFFSET % bs) as usize;
+        let staged = buf
+            .dirty
+            .get(&block)
+            .filter(|bytes| bytes.len() == bs as usize)
+            .ok_or(Error::Corrupt("staged create superblock shape"))?;
+        let free_inodes = |bytes: &[u8]| {
+            let raw = bytes
+                .get(start..start + SUPERBLOCK_SIZE)
+                .ok_or(Error::Corrupt("create superblock outside block"))?;
+            if !self.csum.verify_superblock(raw) {
+                return Err(Error::BadChecksum { what: "superblock" });
+            }
+            Ok(Superblock::parse(raw.to_vec())?.free_inodes_count)
+        };
+        let current = free_inodes(&self.read_block(block)?)?;
+        let staged = free_inodes(staged)?;
+        if current.checked_sub(1) != Some(staged) {
+            return Err(Error::Corrupt("staged create superblock inode debit"));
         }
         Ok(())
     }
