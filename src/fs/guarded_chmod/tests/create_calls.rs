@@ -141,6 +141,41 @@ fn linear_create_rejects_allocation_for_a_different_inode() {
 }
 
 #[test]
+fn linear_create_rejects_extra_staged_inode_allocation() {
+    let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
+    let mut context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let inode = fs.read_inode_verified(parent).unwrap().0;
+    let parent = InodeRef::new(parent, inode.generation);
+    let name = b"single-child";
+    let mut plan = fs.plan_create_at(parent, name, 0o640).unwrap();
+    plan.linear_entry = Some(LinearCreateEntry {
+        parent,
+        requested: name,
+    });
+
+    let ipg = fs.sb.inodes_per_group;
+    let group = ((plan.ino - 1) / ipg) as usize;
+    let block = fs.groups[group].inode_bitmap;
+    let bitmap = plan.buf.dirty.get_mut(&block).unwrap();
+    let other = crate::alloc::find_first_free(bitmap, 0, ipg).unwrap();
+    bitmap[(other / 8) as usize] |= 1 << (other % 8);
+    fs.buffer_refresh_bitmap_csum(&mut plan.buf, group, true)
+        .unwrap();
+
+    let before = dev.bytes();
+    assert!(matches!(
+        fs.commit_create_in(&mut context, plan),
+        Err(Error::Corrupt(
+            "staged create inode bitmap changes other bits"
+        ))
+    ));
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
+#[test]
 fn linear_create_rejects_missing_group_inode_debit() {
     let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
     let mut context = fs.chmod_operation().unwrap();
