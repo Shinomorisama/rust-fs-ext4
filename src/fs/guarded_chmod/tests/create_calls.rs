@@ -176,6 +176,37 @@ fn linear_create_rejects_extra_staged_inode_allocation() {
 }
 
 #[test]
+fn linear_create_rejects_mismatched_inode_bitmap_checksum() {
+    let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
+    let mut context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let inode = fs.read_inode_verified(parent).unwrap().0;
+    let parent = InodeRef::new(parent, inode.generation);
+    let name = b"checksummed-child";
+    let mut plan = fs.plan_create_at(parent, name, 0o640).unwrap();
+    plan.linear_entry = Some(LinearCreateEntry {
+        parent,
+        requested: name,
+    });
+    let group = (plan.ino - 1) / fs.sb.inodes_per_group;
+    let (block, offset) = fs.sb.descriptor_location(u64::from(group));
+    let staged = plan.buf.dirty.get_mut(&block).unwrap();
+    staged[offset + 0x1a] ^= 1;
+    fs.restamp_group_desc_csum(staged, offset, group as usize);
+
+    let before = dev.bytes();
+    assert!(matches!(
+        fs.commit_create_in(&mut context, plan),
+        Err(Error::BadChecksum {
+            what: "inode bitmap"
+        })
+    ));
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
+#[test]
 fn linear_create_rejects_missing_group_inode_debit() {
     let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
     let mut context = fs.chmod_operation().unwrap();
