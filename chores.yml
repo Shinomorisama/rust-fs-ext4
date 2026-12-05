@@ -88,17 +88,13 @@ chore_min_version: 0.6.0
 #   flatters the row.
 #
 #     tier      measured          budget            headroom, and why
-#     native    4,023 / 248,416    4,040 / 250,000   Two-node source 98b8708,
-#                                                    full run 43965365470,
-#                                                    artifact 14282661248:
-#                                                    all 2,565 passes and the
-#                                                    unchanged ignored fuzz.
-#                                                    Five extra slow-test
-#                                                    notices breach 4,020 /
-#                                                    248,000, exit 65. Exact
-#                                                    complete-log replay fails
-#                                                    old caps and passes these;
-#                                                    output/selection/floor stay.
+#     native    4,038 / 250,169    4,040 / 251,000   Bitmap checksum source 16a8688,
+#                                                    run 47482075357, artifact
+#                                                    15919541540: 2,580 passes,
+#                                                    same ignored fuzz. Exact
+#                                                    log replay exits 65 at
+#                                                    250,000 bytes and passes
+#                                                    at 251,000 with floor 1,060.
 #   Historical native measurement and then-current budget:
 #     native    3,977 / 245,220    4,000 / 248,000   Full-node reference 5cc71e7,
 #                                                    run 42278162281, artifact
@@ -890,7 +886,11 @@ tasks:
       # produce 4,023 lines / 248,416 bytes after five extra slow notices.
       # The 4,020/248,000 wrapper returns 65; byte-identical complete-log
       # replay passes 4,040/250,000. Preserve selection, output and floor.
-      - 'scripts/tier.sh "test:native (whole suite, release)" suite 4040 250000 -- scripts/test.sh --locked --release'
+      # Staged bitmap checksum at 16a8688, CI 47482075357, artifact
+      # 15919541540: all 2,580 passes produce 4,038 lines / 250,169 bytes.
+      # Exact archived-log replay exits 65 at 250,000 bytes and passes
+      # at 251,000 with the same line cap, output and executed-test floor.
+      - 'scripts/tier.sh "test:native (whole suite, release)" suite 4040 251000 -- scripts/test.sh --locked --release'
       - 'bash scripts/core.sh test-floor suite 1060'
       - task: test:scripts
       # The command-line tools, built and staged from this checkout, then
