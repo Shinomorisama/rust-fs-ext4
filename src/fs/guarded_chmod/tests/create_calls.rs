@@ -67,6 +67,68 @@ fn linear_create_entry_validation_rejects_wrong_inode_and_peer_change() {
 }
 
 #[test]
+fn strict_linear_create_requires_unique_key_and_exact_spelling() {
+    let (dev, fs, _, _) = specimen(features::FsFlavor::Ext4, 4096);
+    fs.apply_create("/p/d/ReadMe", 0o644).unwrap();
+    let parent_ino = fs.lookup_path_bytes(b"/p/d").unwrap();
+    let (inode, mut raw) = fs.read_inode_verified(parent_ino).unwrap();
+    let flags = inode.flags | crate::inode::InodeFlags::CASEFOLD.bits();
+    raw[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+    fs.finalize_inode_raw(parent_ino, inode.generation, &mut raw)
+        .unwrap();
+    fs.write_inode_raw(parent_ino, &raw).unwrap();
+    drop(fs);
+
+    let mut sb = [0; 1024];
+    dev.read_at(1024, &mut sb).unwrap();
+    let flags = u32::from_le_bytes(sb[0x60..0x64].try_into().unwrap());
+    let flags = flags | features::Incompat::CASEFOLD.bits();
+    sb[0x60..0x64].copy_from_slice(&flags.to_le_bytes());
+    sb[0x27c..0x27e].copy_from_slice(&1u16.to_le_bytes());
+    sb[0x27e..0x280].copy_from_slice(&1u16.to_le_bytes());
+    let checksum = crate::checksum::linux_crc32c(!0, &sb[..0x3fc]);
+    sb[0x3fc..].copy_from_slice(&checksum.to_le_bytes());
+    dev.write_at(1024, &sb).unwrap();
+    dev.writable.store(false, Ordering::SeqCst);
+
+    let fs = Filesystem::mount_lazy(dev.clone()).unwrap();
+    dev.reset();
+    let before = dev.bytes();
+    let context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let parent = InodeRef::new(parent_ino, inode.generation);
+    let block = fs.linear_create_data_block(&inode).unwrap();
+    assert_eq!(block, None);
+    let (folded, _) = fs.read_inode_verified(parent_ino).unwrap();
+    let block = fs.linear_create_data_block(&folded).unwrap().unwrap();
+    let name = b"NewDoc";
+    let mut plan = fs.plan_create_at(parent, name, 0o644).unwrap();
+    fs.validate_linear_create_entries(&context, parent, name, &plan)
+        .unwrap();
+
+    let offset = plan.buf.dirty[&block]
+        .windows(name.len())
+        .position(|bytes| bytes == name)
+        .unwrap();
+    for (stored, requested) in [(b"newdoc", name), (b"README", b"README")] {
+        let staged = plan.buf.dirty.get_mut(&block).unwrap();
+        staged[offset..offset + name.len()].copy_from_slice(stored);
+        assert!(fs
+            .csum
+            .patch_dir_entry_tail(parent_ino, inode.generation, staged));
+        assert!(matches!(
+            fs.validate_linear_create_entries(&context, parent, requested, &plan),
+            Err(Error::CorruptDirEntry(
+                "staged create entries differ from its request"
+            ))
+        ));
+    }
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
+#[test]
 fn linear_create_rejects_nonempty_staged_child_before_effects() {
     let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
     let mut context = fs.chmod_operation().unwrap();

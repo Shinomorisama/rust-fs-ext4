@@ -443,11 +443,12 @@ impl Filesystem {
         let mut prepared = read_entries(staged)?;
         const MISMATCH: Error =
             Error::CorruptDirEntry("staged create entries differ from its request");
-        if base
-            .iter()
-            .any(|entry| entry.name == requested || entry.inode == plan.ino)
-        {
-            return Err(MISMATCH);
+        let encoding = before.directory_casefold_encoding(&self.sb)?;
+        let lookup_name = crate::casefold::LookupName::new(requested, encoding)?;
+        for entry in &base {
+            if lookup_name.matches(&entry.name)? || entry.inode == plan.ino {
+                return Err(MISMATCH);
+            }
         }
         let added = prepared
             .iter()

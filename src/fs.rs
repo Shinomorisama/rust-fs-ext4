@@ -5503,11 +5503,16 @@ impl Filesystem {
             || self.sb.desc_size != 64
             || !self.csum.enabled
             || !incompat.contains(features::Incompat::FILETYPE)
-            || incompat.contains(features::Incompat::CASEFOLD)
             || inode.size != u64::from(bs)
             || inode.has_inline_data()
             || !inode.has_extents()
             || inode.flags & (InodeFlags::INDEX | InodeFlags::ENCRYPT).bits() != 0
+        {
+            return Ok(None);
+        }
+        if incompat.contains(features::Incompat::CASEFOLD)
+            && inode.directory_casefold_encoding(&self.sb)?
+                != Some(crate::superblock::CasefoldEncoding::Utf8_12_1 { strict: true })
         {
             return Ok(None);
         }
