@@ -207,6 +207,45 @@ fn linear_create_rejects_mismatched_inode_bitmap_checksum() {
 }
 
 #[test]
+fn linear_create_rejects_mismatched_current_inode_bitmap_checksum() {
+    let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
+    let inode = fs.stat_ino(parent).unwrap();
+    let parent = InodeRef::new(parent, inode.generation);
+    let name = b"baseline-child";
+    let selected = fs.plan_create_at(parent, name, 0o640).unwrap().ino;
+    let ipg = fs.sb.inodes_per_group;
+    let group = (selected - 1) / ipg;
+    let (block, offset) = fs.sb.descriptor_location(u64::from(group));
+    let mut bytes = fs.read_block(block).unwrap();
+    bytes[offset + 0x1a] ^= 1;
+    fs.restamp_group_desc_csum(&mut bytes, offset, group as usize);
+    let at = block * u64::from(fs.sb.block_size());
+    drop(fs);
+    dev.write_at(at, &bytes).unwrap();
+
+    let fs = Filesystem::mount_lazy(dev.clone()).unwrap();
+    dev.reset();
+    let mut context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let mut plan = fs.plan_create_at(parent, name, 0o640).unwrap();
+    assert_eq!(plan.ino, selected);
+    plan.linear_entry = Some(LinearCreateEntry {
+        parent,
+        requested: name,
+    });
+    let before = dev.bytes();
+    assert!(matches!(
+        fs.commit_create_in(&mut context, plan),
+        Err(Error::BadChecksum {
+            what: "current inode bitmap"
+        })
+    ));
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == before);
+}
+
+#[test]
 fn linear_create_rejects_missing_group_inode_debit() {
     let (dev, fs, parent, _) = specimen(features::FsFlavor::Ext4, 4096);
     let mut context = fs.chmod_operation().unwrap();

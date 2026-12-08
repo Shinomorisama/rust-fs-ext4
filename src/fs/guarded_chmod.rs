@@ -276,21 +276,29 @@ impl Filesystem {
         if !crate::alloc::bit_is_set(staged, bit) {
             return Err(Error::Corrupt("staged create child inode is unallocated"));
         }
-        let (current_flags, recorded_checksum) = self.validate_create_group_debit(buf, group)?;
-        let checksum_bytes = staged
-            .get(..(ipg as usize).div_ceil(8))
-            .ok_or(Error::Corrupt(
-                "staged create inode bitmap checksum coverage",
-            ))?;
+        let (current, prepared) = self.validate_create_group_debit(buf, group)?;
+        let coverage = (ipg as usize).div_ceil(8);
+        let checksum_bytes = staged.get(..coverage).ok_or(Error::Corrupt(
+            "staged create inode bitmap checksum coverage",
+        ))?;
         // The checked create profile requires 64-byte descriptors.
-        if crate::checksum::linux_crc32c(self.csum.seed, checksum_bytes) != recorded_checksum {
+        if crate::checksum::linux_crc32c(self.csum.seed, checksum_bytes)
+            != prepared.inode_bitmap_csum
+        {
             return Err(Error::BadChecksum {
                 what: "inode bitmap",
             });
         }
         // INODE_UNINIT licenses the planner to construct the bitmap from scratch.
-        if !current_flags.contains(bgd::BgdFlags::INODE_UNINIT) {
+        if !current.flags().contains(bgd::BgdFlags::INODE_UNINIT) {
             let mut expected = self.read_block(block)?;
+            if crate::checksum::linux_crc32c(self.csum.seed, &expected[..coverage])
+                != current.inode_bitmap_csum
+            {
+                return Err(Error::BadChecksum {
+                    what: "current inode bitmap",
+                });
+            }
             if crate::alloc::bit_is_set(&expected, bit) {
                 return Err(Error::Corrupt("create child inode is already allocated"));
             }
@@ -308,7 +316,7 @@ impl Filesystem {
         &self,
         buf: &BlockBuffer,
         group: u32,
-    ) -> Result<(bgd::BgdFlags, u32)> {
+    ) -> Result<(BlockGroupDescriptor, BlockGroupDescriptor)> {
         let (block, offset) = self.sb.descriptor_location(u64::from(group));
         let staged = buf
             .dirty
@@ -332,7 +340,7 @@ impl Filesystem {
         if current.free_inodes_count.checked_sub(1) != Some(staged.free_inodes_count) {
             return Err(Error::Corrupt("staged create group inode debit"));
         }
-        Ok((current.flags(), staged.inode_bitmap_csum))
+        Ok((current, staged))
     }
 
     /// Verify the staged checksum before commit preparation updates it.
