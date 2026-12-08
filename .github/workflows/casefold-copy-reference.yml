@@ -1,0 +1,77 @@
+name: Strict casefold copy Linux reference
+
+on:
+  push:
+    branches: [casefold-rw]
+    paths:
+      - .github/workflows/casefold-copy-reference.yml
+      - examples/casefold_copy_reference.rs
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CHORE_VERSION: "0.11.0"
+
+jobs:
+  copy-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: scripts/ci-install-chore.sh
+      - run: chore siblings
+      - name: Verify pinned dependencies
+        run: |
+          test "$(git -C ../rust-fs-core rev-parse HEAD)" = 9e900154a7dff2a6c8f136db31def33bed9f09cc
+          test "$(git -C ../fs-linux-test-harness rev-parse HEAD)" = 7e0a84291c76fe4c762143f6f6d5787cc11749e7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
+
+      - name: Verify the archived strict fixture
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          evidence=tmp/strict-casefold-copy
+          mkdir -p "$evidence"
+          git rev-parse HEAD > "$evidence/source-commit.txt"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/14466114990/zip" > tmp/strict-casefold-copy-input.zip
+          echo '23e943bf9b34b026196fa2aeecb4ea6c9e4f2a528b02d424bf39de1dabff9e18  tmp/strict-casefold-copy-input.zip' | sha256sum -c -
+          unzip -p tmp/strict-casefold-copy-input.zip casefold-stage0/casefold-4096-strict.img > "$evidence/input.img"
+          echo 'a0dabe3454a67b1ba1fe7bb4f880974a518501cb23f419f34886a4d29a5f8b3e  tmp/strict-casefold-copy/input.img' > "$evidence/input.sha256"
+          sha256sum -c "$evidence/input.sha256"
+
+      - name: Create and cold-read the file in Linux
+        id: measure
+        run: |
+          set -euo pipefail
+          cargo build --locked --example casefold_copy_reference
+          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" \
+            2>&1 | tee tmp/strict-casefold-copy/session.log
+          sha256sum -c tmp/strict-casefold-copy/input.sha256
+
+      - name: Verify VM shutdown
+        if: always() && steps.measure.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          status=0
+          chore vm:status > tmp/strict-casefold-copy/vm-status.log 2>&1 || status=$?
+          cat tmp/strict-casefold-copy/vm-status.log
+          test "$status" -eq 1
+          grep -Fxq 'vm: rust-fs-ext4 is not running (stopped)' tmp/strict-casefold-copy/vm-status.log
+
+      - name: Retain the source identity, results and checked image
+        if: always() && steps.prepare.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: strict-casefold-copy-reference
+          path: tmp/strict-casefold-copy/
+          if-no-files-found: error
+          retention-days: 30
