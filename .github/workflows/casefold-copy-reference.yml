@@ -1,4 +1,4 @@
-name: Strict casefold copy Linux reference
+name: Strict casefold copy Linux comparison
 
 on:
   push:
@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/casefold-copy-reference.yml
       - examples/casefold_copy_reference.rs
+      - tests/support/strict_casefold_copy_plan.rs
 
 permissions:
   actions: read
@@ -33,7 +34,7 @@ jobs:
           toolchain: 1.95.0
       - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
 
-      - name: Verify the archived strict fixture
+      - name: Verify the archived strict fixture and Linux result
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,19 +43,35 @@ jobs:
           evidence=tmp/strict-casefold-copy
           mkdir -p "$evidence"
           git rev-parse HEAD > "$evidence/source-commit.txt"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/14466114990/zip" > tmp/strict-casefold-copy-input.zip
-          echo '23e943bf9b34b026196fa2aeecb4ea6c9e4f2a528b02d424bf39de1dabff9e18  tmp/strict-casefold-copy-input.zip' | sha256sum -c -
-          unzip -p tmp/strict-casefold-copy-input.zip casefold-stage0/casefold-4096-strict.img > "$evidence/input.img"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16230312723/zip" > tmp/strict-casefold-copy-reference.zip
+          echo '047df184c9571a244d29b29a6abfa5c32ec553e940d674358af1d5ebb1fc51c2  tmp/strict-casefold-copy-reference.zip' | sha256sum -c -
+          unzip -p tmp/strict-casefold-copy-reference.zip input.img > "$evidence/input.img"
+          unzip -p tmp/strict-casefold-copy-reference.zip create.json > "$evidence/create.json"
+          unzip -p tmp/strict-casefold-copy-reference.zip cold.json > "$evidence/linux-cold.json"
           echo 'a0dabe3454a67b1ba1fe7bb4f880974a518501cb23f419f34886a4d29a5f8b3e  tmp/strict-casefold-copy/input.img' > "$evidence/input.sha256"
           sha256sum -c "$evidence/input.sha256"
+          chmod a-w "$evidence/input.img"
 
-      - name: Create and cold-read the file in Linux
+      - name: Materialize the private create plan in a disposable file
+        run: |
+          set -euo pipefail
+          target=src/fs/guarded_chmod/tests/create_calls.rs
+          cp "$target" tmp/strict-casefold-copy-create-calls.rs
+          trap 'mv tmp/strict-casefold-copy-create-calls.rs "$target"' EXIT
+          printf '\n%s\n' 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/strict_casefold_copy_plan.rs"));' >> "$target"
+          cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_copy_plan_image -- --exact \
+            2>&1 | tee tmp/strict-casefold-copy/plan.log
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' tmp/strict-casefold-copy/plan.log
+          sha256sum -c tmp/strict-casefold-copy/input.sha256
+
+      - name: Cold-read and check the staged image in Linux
         id: measure
         run: |
           set -euo pipefail
           cargo build --locked --example casefold_copy_reference
-          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" \
+          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" --staged \
             2>&1 | tee tmp/strict-casefold-copy/session.log
+          cmp tmp/strict-casefold-copy/linux-cold.json tmp/strict-casefold-copy/cold.json
           sha256sum -c tmp/strict-casefold-copy/input.sha256
 
       - name: Verify VM shutdown

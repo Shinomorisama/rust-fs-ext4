@@ -78,14 +78,22 @@ fn save(dir: &Path, name: &str, output: Output) {
 
 #[cfg(unix)]
 fn main() {
+    let staged = match std::env::args().nth(1).as_deref() {
+        None => false,
+        Some("--staged") => true,
+        Some(other) => panic!("unknown casefold copy reference argument: {other}"),
+    };
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let original = dir.join("input.img");
     let input = fs::read(&original).unwrap();
-    let image = dir.join("linux.img");
-    fs::write(&image, &input).unwrap();
+    let kind = if staged { "staged" } else { "linux" };
+    let image = dir.join(format!("{kind}.img"));
     let image = image.to_str().unwrap();
     let guest = |phase| format!("python3 - {phase} <<'CASEFOLD_PY'\n{GUEST}\nCASEFOLD_PY\n");
-    save(&dir, "create", guest_kernel_write(image, &guest("create")));
+    if !staged {
+        fs::write(image, &input).unwrap();
+        save(&dir, "create", guest_kernel_write(image, &guest("create")));
+    }
     let finished = fs::read(image).unwrap();
     save(&dir, "cold", guest_kernel_read(image, &guest("cold")));
 
@@ -100,7 +108,7 @@ fn main() {
     assert_eq!(after.free_blocks_count, before.free_blocks_count);
     assert!(after.is_clean());
     let counts = format!(
-        "Free inodes {} -> {}, free blocks {} -> {}\nLinux image SHA-256 {}\n",
+        "Free inodes {} -> {}, free blocks {} -> {}\n{kind} image SHA-256 {}\n",
         before.free_inodes_count,
         after.free_inodes_count,
         before.free_blocks_count,
