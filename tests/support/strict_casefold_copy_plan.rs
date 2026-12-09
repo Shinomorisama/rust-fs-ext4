@@ -5,27 +5,33 @@ fn strict_casefold_copy_interrupted_image() {
     use crate::journal_writer::JournalWriter;
     use std::io::Write;
 
-    struct StopBeforeCheckpoint<'a>(&'a Device);
+    const STOP: &str = "stop at the selected journal boundary";
 
-    impl BlockDevice for StopBeforeCheckpoint<'_> {
+    struct StopAfterFlush<'a> {
+        device: &'a Device,
+        flushes: usize,
+        next_offset: u64,
+    }
+
+    impl BlockDevice for StopAfterFlush<'_> {
         fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
-            self.0.read_at(offset, bytes)
+            self.device.read_at(offset, bytes)
         }
 
         fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
-            if self.0.counts()[2] == 2 {
-                assert_eq!((offset, bytes.len()), (0, 4096));
-                return Err(std::io::Error::other("stop before the first home block").into());
+            if self.device.counts()[2] == self.flushes {
+                assert_eq!((offset, bytes.len()), (self.next_offset, 4096));
+                return Err(std::io::Error::other(STOP).into());
             }
-            self.0.write_at(offset, bytes)
+            self.device.write_at(offset, bytes)
         }
 
         fn flush(&self) -> Result<()> {
-            self.0.flush()
+            self.device.flush()
         }
 
         fn size_bytes(&self) -> u64 {
-            self.0.size_bytes()
+            self.device.size_bytes()
         }
 
         fn is_writable(&self) -> bool {
@@ -107,17 +113,25 @@ fn strict_casefold_copy_interrupted_image() {
         .collect();
     assert!(journal_blocks.iter().all(|block| !dirty.contains(block)));
 
+    let unpublished = std::env::var_os("FS_EXT4_STOP_BEFORE_PUBLICATION").is_some();
     let target = device(true);
-    let error = writer
-        .commit(&StopBeforeCheckpoint(target.as_ref()), &tx)
-        .unwrap_err();
+    let boundary = StopAfterFlush {
+        device: target.as_ref(),
+        flushes: if unpublished { 1 } else { 2 },
+        next_offset: if unpublished {
+            journal_blocks[0] * 4096
+        } else {
+            0
+        },
+    };
+    let error = writer.commit(&boundary, &tx).unwrap_err();
     assert!(matches!(
         error,
-        Error::Io(error) if error.to_string() == "stop before the first home block"
+        Error::Io(error) if error.to_string() == STOP
     ));
     assert!(!writer.is_healthy());
     let [_, writes, flushes, _] = target.counts();
-    assert_eq!((writes, flushes), (10, 2));
+    assert_eq!((writes, flushes), (8 + boundary.flushes, boundary.flushes));
     target.writable.store(false, Ordering::SeqCst);
     let reopened = Filesystem::mount_lazy(target.clone()).unwrap();
     assert_ne!(
@@ -129,11 +143,20 @@ fn strict_casefold_copy_interrupted_image() {
         .unwrap();
     assert_eq!(
         (pending.start, pending.sequence),
-        (1, journal_before.sequence)
+        (u32::from(!unpublished), journal_before.sequence)
     );
     assert!(pending.uses_csum_v3() && pending.uses_64bit());
     assert_eq!(pending.uuid, journal_before.uuid);
-    let replay = crate::journal::walk(&reopened, &pending).unwrap();
+    let mut from_payload = pending.clone();
+    if unpublished {
+        let replay = crate::journal::walk(&reopened, &pending).unwrap();
+        assert!(replay.writes.is_empty() && replay.revokes.is_empty());
+        assert_eq!(replay.next_sequence, None);
+        // Inspect the durable payload through an in-memory cursor. The image
+        // retains its clean cursor and exposes no writes to real replay.
+        from_payload.start = 1;
+    }
+    let replay = crate::journal::walk(&reopened, &from_payload).unwrap();
     assert_eq!(replay.last_commit, pending.sequence);
     assert!(replay.revokes.is_empty());
     let destinations: Vec<_> = replay.writes.iter().map(|write| write.fs_block).collect();
@@ -163,7 +186,7 @@ fn strict_casefold_copy_interrupted_image() {
         .enumerate()
         .filter_map(|(n, (actual, expected))| (actual != expected).then_some(n as u64))
         .collect();
-    assert_eq!(modified, journal_blocks);
+    assert_eq!(modified, &journal_blocks[usize::from(unpublished)..]);
     for (name, image) in [("staged.img", staged), ("interrupted.img", interrupted)] {
         let mut file = std::fs::OpenOptions::new()
             .write(true)

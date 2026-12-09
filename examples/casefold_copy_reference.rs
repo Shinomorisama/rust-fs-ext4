@@ -56,6 +56,20 @@ if sys.argv[1] == "create":
     assert delta == (-1, 0)
     print(json.dumps({"create": first, "duplicate": duplicate, "free_delta": delta,
                       "observation": observe()}, sort_keys=True))
+elif sys.argv[1] == "absent":
+    alias_errno = outcome(lambda: os.stat(alias))
+    exact_errno = outcome(lambda: os.stat(stored))
+    assert (alias_errno, exact_errno) == (errno.ENOENT, errno.ENOENT)
+    names = sorted(os.listdir(parent))
+    assert names == original_names
+    directory = os.stat(parent)
+    assert (directory.st_ino, directory.st_size, directory.st_blocks) == (13, 4096, 8)
+    free = os.statvfs(parent)
+    assert (free.f_ffree, free.f_bfree) == (15364, 13304)
+    print(json.dumps({"alias_errno": alias_errno, "exact_errno": exact_errno,
+                      "names": [name.decode() for name in names],
+                      "parent_inode": directory.st_ino, "parent_size": directory.st_size,
+                      "free_inodes": free.f_ffree, "free_blocks": free.f_bfree}, sort_keys=True))
 else:
     report = os.path.join(os.path.dirname(os.environ["IMG"]), "create.json")
     with open(report) as stream:
@@ -78,11 +92,12 @@ fn save(dir: &Path, name: &str, output: Output) {
 
 #[cfg(unix)]
 fn main() {
-    let kind = match std::env::args().nth(1).as_deref() {
-        None => "linux",
-        Some("--staged") => "staged",
-        Some("--journaled") => "journaled",
-        Some("--recover") => "recovered",
+    let (kind, phase) = match std::env::args().nth(1).as_deref() {
+        None => ("linux", "cold"),
+        Some("--staged") => ("staged", "cold"),
+        Some("--journaled") => ("journaled", "cold"),
+        Some("--recover") => ("recovered", "cold"),
+        Some("--recover-unpublished") => ("recovered", "absent"),
         Some(other) => panic!("unknown casefold copy reference argument: {other}"),
     };
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
@@ -103,11 +118,11 @@ fn main() {
             0
         );
         fs::write(image, &before_replay).unwrap();
-        save(&dir, "replay", guest_kernel_write(image, &guest("cold")));
+        save(&dir, "replay", guest_kernel_write(image, &guest(phase)));
         assert!(fs::read(interrupted).unwrap() == before_replay);
     }
     let finished = fs::read(image).unwrap();
-    save(&dir, "cold", guest_kernel_read(image, &guest("cold")));
+    save(&dir, "cold", guest_kernel_read(image, &guest(phase)));
 
     let checker = oracle("e2fsck").args(["-fn", image]).judged();
     fs::write(dir.join("e2fsck.txt"), checker.report()).unwrap();
@@ -116,7 +131,11 @@ fn main() {
     assert!(fs::read(original).unwrap() == input);
     let before = Superblock::parse(input[1024..2048].to_vec()).unwrap();
     let after = Superblock::parse(finished[1024..2048].to_vec()).unwrap();
-    assert_eq!(after.free_inodes_count + 1, before.free_inodes_count);
+    let expected_debit = u32::from(phase != "absent");
+    assert_eq!(
+        after.free_inodes_count + expected_debit,
+        before.free_inodes_count
+    );
     assert_eq!(after.free_blocks_count, before.free_blocks_count);
     assert!(after.is_clean());
     assert_eq!(
