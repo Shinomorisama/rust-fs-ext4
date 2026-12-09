@@ -82,6 +82,7 @@ fn main() {
         None => "linux",
         Some("--staged") => "staged",
         Some("--journaled") => "journaled",
+        Some("--recover") => "recovered",
         Some(other) => panic!("unknown casefold copy reference argument: {other}"),
     };
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
@@ -93,6 +94,17 @@ fn main() {
     if kind == "linux" {
         fs::write(image, &input).unwrap();
         save(&dir, "create", guest_kernel_write(image, &guest("create")));
+    } else if kind == "recovered" {
+        let interrupted = dir.join("interrupted.img");
+        let before_replay = fs::read(&interrupted).unwrap();
+        let sb = Superblock::parse(before_replay[1024..2048].to_vec()).unwrap();
+        assert_ne!(
+            sb.feature_incompat & fs_ext4::features::Incompat::RECOVER.bits(),
+            0
+        );
+        fs::write(image, &before_replay).unwrap();
+        save(&dir, "replay", guest_kernel_write(image, &guest("cold")));
+        assert!(fs::read(interrupted).unwrap() == before_replay);
     }
     let finished = fs::read(image).unwrap();
     save(&dir, "cold", guest_kernel_read(image, &guest("cold")));
@@ -107,6 +119,10 @@ fn main() {
     assert_eq!(after.free_inodes_count + 1, before.free_inodes_count);
     assert_eq!(after.free_blocks_count, before.free_blocks_count);
     assert!(after.is_clean());
+    assert_eq!(
+        after.feature_incompat & fs_ext4::features::Incompat::RECOVER.bits(),
+        0
+    );
     let counts = format!(
         "Free inodes {} -> {}, free blocks {} -> {}\n{kind} image SHA-256 {}\n",
         before.free_inodes_count,

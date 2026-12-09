@@ -1,9 +1,37 @@
 // Included only in the disposable CI checkout for the exact-fixture comparison.
 #[test]
-fn strict_casefold_copy_journal_image() {
+fn strict_casefold_copy_interrupted_image() {
     use crate::jbd2::{journal_block_to_physical, read_checked_recovery_superblock};
     use crate::journal_writer::JournalWriter;
     use std::io::Write;
+
+    struct StopBeforeCheckpoint<'a>(&'a Device);
+
+    impl BlockDevice for StopBeforeCheckpoint<'_> {
+        fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+            self.0.read_at(offset, bytes)
+        }
+
+        fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+            if self.0.counts()[2] == 2 {
+                assert_eq!((offset, bytes.len()), (0, 4096));
+                return Err(std::io::Error::other("stop before the first home block").into());
+            }
+            self.0.write_at(offset, bytes)
+        }
+
+        fn flush(&self) -> Result<()> {
+            self.0.flush()
+        }
+
+        fn size_bytes(&self) -> u64 {
+            self.0.size_bytes()
+        }
+
+        fn is_writable(&self) -> bool {
+            true
+        }
+    }
 
     let dir = std::path::Path::new("tmp/strict-casefold-copy");
     let input = dir.join("input.img");
@@ -79,40 +107,64 @@ fn strict_casefold_copy_journal_image() {
         .collect();
     assert!(journal_blocks.iter().all(|block| !dirty.contains(block)));
 
-    // The successful single transaction goes to independent scratch storage.
-    // The read-only planning mount and the public dispatch are separate.
     let target = device(true);
-    writer.commit(target.as_ref(), &tx).unwrap();
-    assert!(writer.is_healthy());
+    let error = writer
+        .commit(&StopBeforeCheckpoint(target.as_ref()), &tx)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Io(error) if error.to_string() == "stop before the first home block"
+    ));
+    assert!(!writer.is_healthy());
     let [_, writes, flushes, _] = target.counts();
-    assert_eq!((writes, flushes), (18, 4));
+    assert_eq!((writes, flushes), (10, 2));
     target.writable.store(false, Ordering::SeqCst);
     let reopened = Filesystem::mount_lazy(target.clone()).unwrap();
-    assert!(reopened.sb.is_clean() && reopened.csum.enabled);
-    assert_eq!(
+    assert_ne!(
         reopened.sb.feature_incompat & features::Incompat::RECOVER.bits(),
         0
     );
-    let journal_after = read_checked_recovery_superblock(&reopened)
+    let pending = read_checked_recovery_superblock(&reopened)
         .unwrap()
         .unwrap();
-    assert!(journal_after.is_clean());
-    assert!(journal_after.uses_csum_v3() && journal_after.uses_64bit());
-    assert_eq!(journal_after.uuid, journal_before.uuid);
     assert_eq!(
-        journal_after.sequence,
-        journal_before.sequence.wrapping_add(1)
+        (pending.start, pending.sequence),
+        (1, journal_before.sequence)
     );
-    assert_eq!(reopened.lookup_at(parent, name).unwrap(), plan.ino);
-    let journaled = target.bytes();
-    let differs_from_staged: Vec<_> = journaled
+    assert!(pending.uses_csum_v3() && pending.uses_64bit());
+    assert_eq!(pending.uuid, journal_before.uuid);
+    let replay = crate::journal::walk(&reopened, &pending).unwrap();
+    assert_eq!(replay.last_commit, pending.sequence);
+    assert!(replay.revokes.is_empty());
+    let destinations: Vec<_> = replay.writes.iter().map(|write| write.fs_block).collect();
+    assert_eq!(destinations, dirty);
+    for write in replay.writes {
+        let block = journal_block_to_physical(&fs, &journal_inode, write.journal_block)
+            .unwrap()
+            .unwrap();
+        let mut logged = reopened.read_block(block).unwrap();
+        if write.flags & crate::journal::TAG_ESCAPED != 0 {
+            logged[..4].copy_from_slice(&crate::jbd2::JBD2_MAGIC_NUMBER.to_be_bytes());
+        }
+        let offset = usize::try_from(write.fs_block * 4096).unwrap();
+        let mut expected = staged[offset..offset + 4096].to_vec();
+        if write.fs_block == 0 {
+            crate::journal_apply::set_needs_recovery_in(&mut expected[1024..2048], true);
+        }
+        assert!(logged == expected);
+    }
+
+    let interrupted = target.bytes();
+    let mut marked = original.clone();
+    crate::journal_apply::set_needs_recovery_in(&mut marked[1024..2048], true);
+    let modified: Vec<_> = interrupted
         .chunks_exact(4096)
-        .zip(staged.chunks_exact(4096))
+        .zip(marked.chunks_exact(4096))
         .enumerate()
         .filter_map(|(n, (actual, expected))| (actual != expected).then_some(n as u64))
         .collect();
-    assert_eq!(differs_from_staged, journal_blocks);
-    for (name, image) in [("staged.img", staged), ("journaled.img", journaled)] {
+    assert_eq!(modified, journal_blocks);
+    for (name, image) in [("staged.img", staged), ("interrupted.img", interrupted)] {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -124,8 +176,10 @@ fn strict_casefold_copy_journal_image() {
     std::fs::write(
         dir.join("journal-plan.txt"),
         format!(
-            "parent {parent_ino}, child {}, staged blocks {dirty:?}\n+             journal blocks {journal_blocks:?}, sequence {} -> {}, cursor {}\n+             {writes} writes, {flushes} flushes, RECOVER clear\n",
-            plan.ino, journal_before.sequence, journal_after.sequence, journal_after.start
+            "parent {parent_ino}, child {}, staged blocks {dirty:?}\n\
+             journal blocks {journal_blocks:?}, sequence {}, cursor {}\n\
+             {writes} writes, {flushes} flushes, RECOVER set, no home-block writes\n",
+            plan.ino, pending.sequence, pending.start
         ),
     )
     .unwrap();
