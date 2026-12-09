@@ -78,19 +78,19 @@ fn save(dir: &Path, name: &str, output: Output) {
 
 #[cfg(unix)]
 fn main() {
-    let staged = match std::env::args().nth(1).as_deref() {
-        None => false,
-        Some("--staged") => true,
+    let kind = match std::env::args().nth(1).as_deref() {
+        None => "linux",
+        Some("--staged") => "staged",
+        Some("--journaled") => "journaled",
         Some(other) => panic!("unknown casefold copy reference argument: {other}"),
     };
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let original = dir.join("input.img");
     let input = fs::read(&original).unwrap();
-    let kind = if staged { "staged" } else { "linux" };
     let image = dir.join(format!("{kind}.img"));
     let image = image.to_str().unwrap();
     let guest = |phase| format!("python3 - {phase} <<'CASEFOLD_PY'\n{GUEST}\nCASEFOLD_PY\n");
-    if !staged {
+    if kind == "linux" {
         fs::write(image, &input).unwrap();
         save(&dir, "create", guest_kernel_write(image, &guest("create")));
     }
