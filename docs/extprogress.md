@@ -12,18 +12,193 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` (set 2026-12-09).** Separate the existing
-single-chunk positional write staging from its commit so the
-same planner can run in a private read-only diagnostic.
-Preserve ordinary `apply_pwrite_ino` behavior and public
-casefold write refusal. On the verified post-create image
-from archive **16268024889**, stage one deterministic 4 KiB
-payload at offset zero for `Copy-Probe.bin`. Check the
-payload, extent, one-block allocation, inode size and
-unchanged inode count before discarding the plan. Retain
-the focused ordinary positional-write controls. Pause
-after this one staging result.
-[Positional write path](../src/fs.rs) · [Verified post-create fixture](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48274481284/artifacts/16268024889)
+**Next `do next` · Stage 4 · one result, then pause.** Separate single-chunk
+staging from commit in [`apply_pwrite_ino`](../src/fs.rs). Use the same planner
+in a private read-only diagnostic. Keep ordinary write behavior, chunking,
+inline conversion, error ordering and all public casefold refusals intact.
+
+1. Verify [archive 16268024889](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48274481284/artifacts/16268024889)
+   against SHA-256
+   `5c3b8e21828a21ec5480110cc3f5eef72466c6260c40f0370179d39f3068b5c9`.
+   Use **`recovered.img`**, SHA-256
+   `bf6698935d6eccc7c58fa9e6f88295d5206c3147f56f701c5dad68ea9e64de22`.
+   This is the [post-create image](#linux-replays-the-durable-strict-casefold-create--2026-12-09).
+   The pre-publication control lacks the file.
+2. Resolve `/fold_small/Copy-Probe.bin` and `copy-probe.bin` in that parent
+   to the same empty inode **1021**. Stage the first **4,096 bytes** of the
+   [existing WinFsp payload](../tests/c_smoke/winfsp_checked.py) at offset zero.
+3. Check the bytes, one initialized extent at logical block zero, size 4,096,
+   eight 512-byte sectors, one new block bitmap bit and matching group and
+   volume counts. Expect **13,304 → 13,303** free blocks and **15,363** free
+   inodes throughout. Discard the plan. Require zero device writes and flushes,
+   unchanged input digest, stored spelling and live size zero.
+4. Retain the [journal sizing](../tests/pwrite_fits_the_journal.rs), inline,
+   out-of-space and [C positional-write](../tests/capi_pwrite.rs) controls in
+   their proper tiers. Record the result or first failing invariant. **Stop
+   before committing any payload to an image.** No Windows run in this batch.
+
+**Batch limit.** One `do next` means one observable result. Target **10–15
+percentage points of session usage** including review and handoff. Record
+opening and closing readings if visible, wrap up at 10 and leave room to
+stop by 15. Stop sooner on success or low allowance. If the meter is hidden,
+report “usage unavailable,” limit work to one small deliverable and wait for
+the user to check usage. Calibrate from their reading. Never start the next
+row automatically.
+
+## Planned stages and our position
+
+This table and the assignment above govern the next run. Update them in
+place. Older “next” instructions and pending statuses below the
+[evidence log](#evidence-log) reflect their dates. Read the linked evidence
+for the active change, [reporting rules](#required-chat-opening-and-staged-progress-reports)
+and [write conditions](#conditions-still-required-before-enabling-writes).
+
+| Stage | Purpose | Current evidence and remaining work |
+|---|---|---|
+| 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md) and the strict empty create are verified. The matching content write needs its own Linux reference. |
+| 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
+| 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
+| 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
+| 4 | Create and change files and directories | **Active.** One strict, non-growing linear create passed privately. File contents, live ownership, serialization and the remaining namespace operations need qualification. |
+| 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
+| 6 | Recover interruptions and admit writes safely | Linux verified a completed empty create and both sides of journal publication. Content, later failures, checked release and admission remain open. |
+| 7 | Deliver Windows and device integration | Ordinary image passed WinFsp → cold Linux. Strict casefold passed refusal and read-only checks. Writable casefold, installed adapter, partition and hardware remain open. |
+
+## Route to a working card
+
+**First product milestone.** Copy a new file through WinFsp into a casefold
+directory on a disposable image, flush, release, then open the alternate
+spelling first on a fresh Linux mount. Require one exact stored name, the
+right bytes, duplicate refusal, a clean journal and a judged clean filesystem.
+Then change the file in Linux and reopen it in Windows. Track the first
+unmet condition in this sequence. The first target is the existing strict
+Unicode 12.1 profile with 4 KiB blocks, metadata checksums, a 64-bit
+checksum-v3 journal and a small linear parent. The final target remains
+a populated 1.5 TB card and ordinary desktop use.
+
+### Order of work for Sol
+
+Each row describes a result to reach over one or more bounded runs. After
+the staging assignment, start with a fresh, reproducible Linux input for
+the content comparison. If an expected result fails, fix the first
+demonstrated blocker and repeat that comparison before adding cases.
+
+| Order | Work to prioritize | Evidence that lets us move on |
+|---|---|---|
+| 1. Reproduce the copy | Reuse the [Stage 0 generator](../tests/casefold_fixture_oracle.rs), [copy comparison](../examples/casefold_copy_reference.rs) and private planner. Make independent Linux and driver copies from the same verified input. | A fresh run can generate its own empty-file input and compare a successful journaled 4 KiB write with Linux. Check alias-first cold reads, exact bytes, inode relationships, allocation changes, protected bytes, checksums and all five checker passes. |
+| 2. Observe Windows early | On the ordinary disposable image, restore the [checked WinFsp probe](../.github/workflows/casefold-winfsp-checked.yml). Trace a Windows file copy as well as the existing exclusive-create control. Record calls, offsets, lengths, status, flush and release. | List callbacks required for a fresh copy, including any size or timestamp changes. Rank missing operations by this trace. Confirm Explorer separately if the runner only supports scripted copies. If the adapter is unavailable, continue independent Linux work and keep Windows pending. |
+| 3. Prove a complete transfer | Extend the same payload by **1,027 bytes** to the existing **5,123-byte** Windows reference. Add a write larger than one journal transaction. Reuse [chunk tests](../tests/pwrite_chunking_oracle.rs) and [interruption controls](../tests/journal_writer_crash_pwrite_rmdir_xattr.rs). | Compare single-call and split writes. Verify the tail and full hash. At each interruption require the durable state for that point. Before create the file is absent. After create it is empty. Each committed chunk adds only its exact bytes. |
+| 4. Connect the checked path | Exercise create → write → flush → finish in one private checked session. Cover Rust and C path and inode calls, aliases, stale handles, concurrent requests, duplicate refusal, full media and I/O failures. | Each operation holds the mount guard from lookup through durable commit and publication. The original inode and generation remain bound across callbacks or the request fails safely. A second writer is excluded. A failed flush or finish cannot report safe eject. |
+| 5. Qualify the first writable profile | Review every reachable mount, replay, write, maintenance and release entry against the [existing conditions](#conditions-still-required-before-enabling-writes). Prove all unsupported routes refuse safely. Keep the default volume-wide write refusal. | Only after the review passes, exercise the qualified opt-in path in the Windows VM and pass the same released image to the pinned Linux VM, then back to Windows. Retain hashes, name bytes and check reports for each handoff. |
+| 6. Finish everyday use | Repeat the round trip with nested folders, indexed growth, Unicode aliases, overwrite, truncate, rename, delete, directory inheritance, ordinary ↔ folded moves, many small files and multi-GB files. | A manifest of names, identities, sizes and hashes survives repeated alternating mounts. Every supported operation passes its own recovery and refusal checks. Unqualified operations remain explicitly refused. |
+
+### Decisions that prevent rework
+
+- **Make the inputs reproducible before they expire.** GitHub lists the
+  Windows casefold fixture **14466114990** expiring Dec 18, 2026, ordinary
+  inputs **14789346547 / 14803971622** Dec 23, and the copy archives Jan 8,
+  2027 (UTC). Use [same-run artifacts](https://docs.github.com/en/actions/tutorials/store-and-share-data)
+  between producer and consumer jobs. Verify source, recipe, guest profile
+  and digests at both ends. Rebuilds can have different timestamps, block
+  choices and inode numbers. Compare semantic results across builds and
+  exact identities and bytes within one lineage. Preserve historical hashes.
+  If the next input expires, regenerate and independently verify the
+  post-create fixture first. Never substitute an unchecked image.
+- **Make Windows repeatable.** The checked workflow expects the corrected
+  [adapter patch](#winfsp-build-exposed-missing-windows-imports--2026-11-23)
+  as a dispatch input. Its digest is recorded but the patch was absent from
+  this workspace. Recover the verified input or qualify a new reviewed
+  scratch adapter against the ordinary round trip and casefold refusal.
+  Keep adapter work isolated from the library and sibling checkouts.
+  The [pinned adapter](https://github.com/Shinomorisama/ext4-win-driver/blob/393665e6cf7277422385154deeb8d2e4401dfa93/src/mount.rs#L984)
+  looks up the path again on writes. Cover rename and path reuse with two
+  handles before relying on that path for file identity.
+- **Measure scaling before integrating ownership.** The [strict create](#the-strict-staged-create-preserves-block-ownership--2026-12-08)
+  charged 1,028 and 1,029 reads for two complete views. The [9 GiB comparison](#sparse-linux-io-comparison-verified--2026-11-26)
+  had only 12 allocated inodes. Before step 4, vary occupancy and inode
+  count separately from capacity. Measure first mount, repeated creates,
+  writes and finish for reads, memory, time and throughput. Compare against
+  the ordinary copy on the same runner. Increasing unrelated file counts
+  must not add a full inventory to each write. Use the
+  [reviewed ownership design](#transaction-current-ownership-design-checkpoint--2026-10-14)
+  to validate once per stable, exclusively owned view and check each
+  transaction's changes. Compare against complete scans in tests. Publish
+  only after durable success, invalidate on replay, refresh or uncertainty,
+  and refuse incomplete proofs.
+- **Check the intended format early.** [Valve confirms ext4 with casefold](https://www.steamdeck.com/en/faq)
+  for Steam Deck. Its exact feature mix is still unknown. Compare the
+  strict fixture with non-strict, indexed and populated Linux-created
+  examples before broadening support. Record feature masks, encoding,
+  directory flags, journal and geometry. In particular, the current
+  [inode-role reader](../src/inode_roles.rs) excludes `RESIZE_INODE`.
+  Classify incompatible profiles explicitly and require zero writes or
+  flushes on refused admission. Revisit index shapes when a target workload
+  needs them or their refusal remains unproven.
+
+### Verification and release
+
+Run related cases from fresh copies in one focused job with separate
+verdicts and retained failures. Produce a manifest of expected and completed
+cases, source and image digests, checker results and VM shutdown. Fail on
+missing cases. Automate the repeated comparisons so review can concentrate
+on changed bytes, new behavior and discrepancies. Sweep write and flush
+boundaries, including partial checkpoint and release, with immediate and
+flush-dependent durability.
+Use the [journal format](https://docs.kernel.org/filesystems/ext4/journal.html)
+and [checked recovery contract](CHECKED-RECOVERY.md). Verify recovery in
+both directions with the pinned Linux harness, cold content checks and
+judged `e2fsck -fn`. Prove that Windows [flush failures](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
+reach callers. A multi-transaction copy can leave committed data after
+an error. Never promise whole-copy atomicity.
+
+For release, publish a tested support matrix, measured performance and
+clear read-only, backup, recovery and safe-eject guidance. Qualify a clean
+Windows install, update and rollback, automatic mounting, exclusive partition
+access and eject with disposable virtual disks. Production adapter changes
+need separate authorization. Reserve a backed-up spare card for actual
+reader behavior, removal, power loss, suspend/resume and repeated Windows ↔
+Linux ↔ SteamOS use on each claimed device. The VM work can proceed without
+a Deck or Frame. Keep hardware readiness separate from VM readiness.
+
+### Keep the batch useful
+
+At `190d3ec`, **37 of the last 60 commits** changed only this handoff.
+The last five copy checks each had a separate handoff push. Each triggered
+[full CI](../.github/workflows/ci.yml), taking about an hour or more per
+run, while the focused comparisons took about four minutes and ran concurrently.
+
+1. Fetch `origin/casefold-rw`, preserve local work and check the exact
+   source and pending run IDs. Reuse reviewed results only for unchanged
+   inputs and scope. Investigate new failures before claiming a pass.
+2. Group related assertions under one observable result. For a defect,
+   reproduce it, fix it and rerun that same control within one batch when
+   it fits. Run cheap relevant guards before VM work. Keep the baseline,
+   full suites, test-name comparisons, floors, budgets, focused review
+   and independent checks. Preserve the reproducer if stopping early.
+3. Prefer **one push** with the change and short handoff together. Mark
+   remote checks pending for that tip. Save the exact pushed SHA and run IDs
+   immediately in local evidence and the closing report. On resume, recover
+   runs by SHA and fold the conclusions into the next substantive update.
+   Avoid a second push solely to record a run number. The [copy workflow](../.github/workflows/casefold-copy-reference.yml)
+   currently triggers on its workflow, example and support file. A change
+   to `src/fs.rs` alone does not run that comparison. When adding the
+   reproducible comparison, cover its production inputs in the trigger.
+4. Record one result, evidence links, unrun or failed checks and one exact
+   next action here. Pause for the next `do next`. Measure progress by
+   completed copy and recovery scenarios, with no inferred stage percentage.
+
+## Evidence log
+
+### Planning review and prior CI outcomes — 2026-12-09
+
+Planning only. Public write policy and implementation status are unchanged.
+GitHub reports 11/11 full jobs passed for [`4025aa8`](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48274481200)
+and [`190d3ec`](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48277046878).
+The [`e0219f3` native job](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48275587531/job/148205873863)
+exceeded its 4,040-line limit by two. The [`b769821` guest log](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48276108624/artifacts/16270306043)
+shows provisioning shutdown could not be confirmed before the guest suite
+started. Its focused comparison passed. The later documentation run does
+not replace the failed source run. No checks were rerun for this review.
 
 ### Linux leaves the strict casefold create absent before journal publication — 2026-12-09
 
@@ -56,8 +231,8 @@ Both interruption controls passed locally. Formatting,
 example Clippy, guest Python and shell syntax, provenance
 and whitespace checks passed. The local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-casefold-before-publication/`.
-Full CI **48276108624** is pending. The two interruption
-results cover one strict empty-file create on opposite
+Full CI **48276108624** later failed during guest setup.
+The two interruption results cover one strict empty-file create on opposite
 sides of journal publication. Public casefold writes remain
 blocked, and hardware qualification remains open.
 [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48276108624)
@@ -102,7 +277,7 @@ The native exact test, example Clippy, formatting, script
 syntax, provenance and whitespace checks passed. Local
 evidence is under
 `casefold-evidence/checked-recovery-admission/strict-casefold-journal-replay/`.
-Full CI **48274481200** is pending. Public casefold writes
+Full CI **48274481200** subsequently passed. Public casefold writes
 remain blocked.
 [Private test](../tests/support/strict_casefold_copy_plan.rs) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48274481200)
 
@@ -2571,45 +2746,6 @@ This preparation used saved CI evidence and raw reads. The handoff source
 `46a4e04` passed all 11 full CI jobs. The Windows mount remains to be tested.
 [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/44424476956)
 
-**One `do next` means one batch.** Target **10–15 percentage points of the
-session allowance** per run, including review and handoff. Choose one
-observable result at the start. When a session meter is available, record
-the opening and closing readings, begin wrapping up around 10 points
-consumed, and leave room to finish by 15. Stop earlier after the result or when the
-remaining allowance is tight. When the meter is unavailable, report
-“usage unavailable,” use one small deliverable as the limit, and let the
-user check usage before continuing. Calibrate the next batch from that
-reading when available. At each stop update this section with the result,
-source SHA, evidence or pending CI run IDs, and one exact resume action.
-Save CI run IDs as soon as they exist so an interruption leaves a way
-to recover the work. Wait for the user's next `do next`. An in-flight CI
-run can finish between batches and its saved result can be inspected on resume.
-
-**Milestones for the VM work.** Split each into smaller batches as needed.
-
-1. Mount the selected image read-only in the Windows VM. List the original
-   filename, open it through an equivalent spelling, verify its contents
-   and unmount. Verify the image digest is unchanged.
-2. Trace the Windows operations needed for one ordinary file copy and clean
-   release. Prioritize the first missing operation, ownership check or
-   recovery guarantee. Estimate mount-time and per-create work for a
-   populated 1.5 TB filesystem early. Extend index coverage when the chosen
-   path needs it or its safe refusal still needs proof.
-3. Qualify that profile against independent Linux checks, including
-   duplicate-name handling, refused operations and interrupted writes.
-   Once the existing write-enablement conditions pass for the profile,
-   copy a file in the Windows VM, eject, and cold-open the same image in
-   the Linux VM. Verify original spelling, content hash and a clean
-   filesystem. Use cheap relevant shell guards before the expensive VM
-   tiers and reuse already reviewed evidence for unchanged cases.
-   [Write-enablement conditions](#conditions-still-required-before-enabling-writes)
-
-Linux reference, recovery and filesystem checks belong in the pinned Linux
-harness VM. WinFsp behavior and cross-OS image handoff can be exercised
-with a Windows VM. Physical reader/card behavior, real removal or power
-loss, and compatibility on a particular Steam Deck or Steam Frame require
-later hardware checks. Hardware access is unnecessary for the VM milestones.
-
 ## Required chat opening and staged progress reports
 
 When the user links the repository in a new chat, read the initial `AGENTS.md`,
@@ -2617,9 +2753,10 @@ follow its pointer to the latest `casefold-rw`, read that branch's `AGENTS.md`,
 then read this handoff. Verify the current commit, local work and available CI
 evidence. Resume the latest bounded task rather than restarting completed work.
 
-Before implementation, explain the project to a noncoder: the aim is one ext4
-microSD card usable across Windows, Linux and eventually SteamOS; casefold makes
-different capitalizations refer to the same name while preserving saved spelling.
+Include two or three plain-language sentences about the project goal in
+each response. The aim is one ext4 microSD card usable across Windows,
+Linux and eventually SteamOS. Casefold makes different capitalizations
+refer to the same name while preserving saved spelling.
 State the present qualification limits and whether normal casefold writes remain
 blocked. Describe the approach: one bounded checkpoint at a time, reproduce a
 defect before fixing it, preserve passing baseline tests, perform focused reviews,
@@ -2629,7 +2766,7 @@ before pausing. Scratch-image results do not qualify a real card or Windows use.
 At both the start and conclusion of **each staged run**, post a self-contained
 report containing:
 
-1. The complete Stage 0–7 table from **Planned stages and our position**, with
+1. The complete Stage 0–7 table from [Planned stages and our position](#planned-stages-and-our-position), with
    plain-language purposes and current progress for every stage. Repost the full
    list even when only one stage changed; retain the original numbering.
 2. The active stage (or overlapping stages), its completed and remaining work,
@@ -2669,7 +2806,7 @@ successful and failed child commands. Setup-shell/Python syntax checks pass;
 the complete download/bootstrap has not been rerun in an empty machine here.
 Do not reuse an old generated PRoot wrapper on a fresh setup.
 
-The project checkpoint below remains authoritative. The subsequent saved-byte
+Use [Sol's next batch](#sols-next-batch) for current work. The subsequent saved-byte
 audit now confirms corrected growth source `09cf8dc` passed focused
 **40744071010** (growth **123013076874**, allocation-free **123013076829**)
 and full **40744071049**. Setup-only tip `aaf5e2a` also passed full
@@ -2681,6 +2818,10 @@ will honor/retain Full access or session approvals. All changes are intended
 for `casefold-rw`, never main or siblings.
 
 ## Current checkpoint
+
+The [live stage table](#planned-stages-and-our-position) and
+[next assignment](#sols-next-batch) are at the top. The entries here
+preserve the earlier index work and its evidence.
 
 - **Repaired source CI closed — 2026-11-18.** At `8849dc3`, full CI passed
   all 11 jobs including `ci-ok`, and focused CI passed all 27 jobs. The
@@ -18139,9 +18280,10 @@ uses GitHub test evidence; it does not claim a new local casefold suite ran.
 The local sibling core is still onboarding's v0.3.6, whereas the recorded
 casefold baseline used v0.3.0; neither sibling source has been changed.
 
-## Planned stages and our position
+## Detailed stage history
 
-These retain the original plan's Stage 0–7 numbering. Completed foundations cover the qualified subset, not every possible ext4 combination.
+These earlier entries retain the original Stage 0–7 numbering. For current
+reports use the [live stage table](#planned-stages-and-our-position).
 
 | Stage | Work | Current position |
 |---|---|---|
