@@ -12,17 +12,18 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · exercise the Windows copy data in the strict profile.**
-Recover the exact-source checked WinFsp result for the
-[ordinary copy trace](#the-ordinary-windows-copy-has-a-callback-trace).
-Resolve any failure or missing evidence from that run as the batch.
-Once the trace passes, identify the first data operation it sent after
-create. Use its offset and length to extend the private strict casefold
-copy past 4 KiB. Compare the **5,123-byte** payload, including the final
-**1,027 bytes**, against Linux in the pinned harness. Keep the existing
-4 KiB checks and public write refusal. Stop after one verified content
-comparison. Use the observed size and metadata callbacks to plan their
-own checks.
+**Next `do next` · check the sparse resize Windows sends before writing.**
+The [ordinary copy trace](#the-ordinary-windows-copy-has-a-callback-trace)
+shows `set_file_size(5123)` with allocation set to false immediately
+after create. This calls `fs_ext4_truncate` and reaches the sparse
+grow path. Reuse its inode update logic for a private plan on the strict
+empty-file fixture. Check that logical length becomes **5,123 bytes**
+with zero allocated sectors, no extent or bitmap change, the same
+inode and spelling, and reads returning zeros across both blocks.
+Compare with an independent Linux sparse grow in the pinned harness.
+Keep the existing 4 KiB checks and public casefold write refusal.
+Stop after recognizing the first Windows size change on that fixture.
+The 5,123-byte data write and modification-time update follow separately.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -49,7 +50,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | The first 4 KiB plan checkpointed privately, and Linux verified its bytes and name. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary Windows VM copy, flush and release baseline has been reproduced. The native-copy trace has its own Windows run. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** Ordinary copy, flush and release passed, and the native Windows trace identified the sparse resize before the first write. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -192,12 +193,25 @@ local patch and compressed copy are under
 The [probe](../tests/c_smoke/winfsp_checked.py) retains the exclusive
 create control, then copies a separate 5,123-byte source with
 `CopyFileW` into a fresh destination, flushes it, checks every byte
-and releases the drive. It verifies that the trace covers a create,
-all written bytes, file flush and checked release. The trace also
-retains size, attribute, timestamp and related callbacks if called.
-The focused result for the current source is pending at dispatch.
-Local syntax and trace acceptance checks passed. Missing data, flush
-and successful release each fail the trace check.
+and releases the drive. Local syntax and trace acceptance checks passed.
+Missing data, flush and successful release each fail the trace check.
+
+[Windows run 49098415335](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49098415335)
+passed job **151030701454** at `98e6987`. The successful sequence was
+create, set file size to **5,123** with allocation false, write
+**5,123 bytes at offset zero**, set basic info with a supplied
+modification time, cleanup and close. The probe's explicit flush
+and checked release succeeded. The traced size operation uses
+`fs_ext4_truncate` and the metadata operation uses `fs_ext4_utimens`.
+
+The [verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49098415335/artifacts/16670135616)
+retains the trace, successful verdict and finished image. Its SHA-256 is
+`4e2b066071bda62e44c7a957fa97d3151cfb00ebeb9bc854d1212b3f8e84b82c`.
+The finished image SHA-256 is
+`7b8d0852ceddbc1f02cdc627901cfe1d45e4633221e16f9f4ad6d71fb5a06c74`.
+Raw readback verified both copied files and the existing replayed
+payload, ext4 and journal checksums, clear RECOVER and journal cursor
+zero. This run qualifies the traced ordinary Windows fixture.
 
 ### The ordinary Windows copy baseline runs again
 
