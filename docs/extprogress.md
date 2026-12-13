@@ -12,30 +12,23 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · Stage 4 · one result, then pause.** Separate single-chunk
-staging from commit in [`apply_pwrite_ino`](../src/fs.rs). Use the same planner
-in a private read-only diagnostic. Keep ordinary write behavior, chunking,
-inline conversion, error ordering and all public casefold refusals intact.
+**Next `do next` · Stages 0 and 4 · one Linux reference, then pause.**
+Extend the existing [Linux copy comparison](../examples/casefold_copy_reference.rs)
+to generate a strict 4 KiB fixture in the pinned guest from the
+[Stage 0 recipe](CASEFOLD-STAGE0.md). Create the empty
+`/fold_small/Copy-Probe.bin` with Linux. Save that verified image and
+have Linux write the first 4,096 bytes of the WinFsp payload at offset
+zero on a disposable copy. Record both images and hashes in that run.
 
-1. Verify [archive 16268024889](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48274481284/artifacts/16268024889)
-   against SHA-256
-   `5c3b8e21828a21ec5480110cc3f5eef72466c6260c40f0370179d39f3068b5c9`.
-   Use **`recovered.img`**, SHA-256
-   `bf6698935d6eccc7c58fa9e6f88295d5206c3147f56f701c5dad68ea9e64de22`.
-   This is the [post-create image](#linux-replays-the-durable-strict-casefold-create--2026-12-09).
-   The pre-publication control lacks the file.
-2. Resolve `/fold_small/Copy-Probe.bin` and `copy-probe.bin` in that parent
-   to the same empty inode **1021**. Stage the first **4,096 bytes** of the
-   [existing WinFsp payload](../tests/c_smoke/winfsp_checked.py) at offset zero.
-3. Check the bytes, one initialized extent at logical block zero, size 4,096,
-   eight 512-byte sectors, one new block bitmap bit and matching group and
-   volume counts. Expect **13,304 → 13,303** free blocks and **15,363** free
-   inodes throughout. Discard the plan. Require zero device writes and flushes,
-   unchanged input digest, stored spelling and live size zero.
-4. Retain the [journal sizing](../tests/pwrite_fits_the_journal.rs), inline,
-   out-of-space and [C positional-write](../tests/capi_pwrite.rs) controls in
-   their proper tiers. Record the result or first failing invariant. **Stop
-   before committing any payload to an image.** No Windows run in this batch.
+On a cold Linux mount, open the alias first and check it and the stored
+spelling resolve to one inode. Compare exact contents, size, sectors,
+free-inode count and one-block free-space debit against the empty image.
+Check both images with the judged non-repairing checker and record VM
+shutdown. Compare semantic results with the
+[private plan](#the-first-strict-casefold-content-block-stages-without-writes).
+The refreshed input may have different inode and block numbers. Stop
+after the Linux reference and its evidence. Driver journal emission is
+the following batch.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -59,7 +52,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** One strict, non-growing linear create passed privately. File contents, live ownership, serialization and the remaining namespace operations need qualification. |
+| 4 | Create and change files and directories | **Active.** A strict linear create and the first 4 KiB content plan passed privately. Linux content comparison, live ownership, serialization and the remaining namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified a completed empty create and both sides of journal publication. Content, later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | Ordinary image passed WinFsp → cold Linux. Strict casefold passed refusal and read-only checks. Writable casefold, installed adapter, partition and hardware remain open. |
@@ -188,6 +181,59 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### The first strict casefold content block stages without writes
+
+`apply_pwrite_ino` now stages a single chunk through a private helper and
+commits the resulting buffer at the existing write boundary. The
+[private diagnostic](../tests/support/strict_casefold_content_plan.rs)
+used the post-create `recovered.img` from
+[archive 16268024889](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48274481284/artifacts/16268024889).
+The ZIP SHA-256 is
+`5c3b8e21828a21ec5480110cc3f5eef72466c6260c40f0370179d39f3068b5c9`.
+The recovered image SHA-256 is
+`bf6698935d6eccc7c58fa9e6f88295d5206c3147f56f701c5dad68ea9e64de22`.
+
+Both spellings resolve to inode **1021**. The plan holds 4,096 bytes
+with payload SHA-256
+`4bdb590eaadb6efc9fc001b29f09b2af9edf289898cd204289fcf5557d97cb87`.
+The inode keeps one link and maps logical block **0** to initialized
+block **2074**. Size becomes 4,096 with eight 512-byte sectors. The plan
+sets one block bitmap bit. Group and volume free blocks go from
+**13,304** to **13,303** and free inodes stay at **15,363**. Inode,
+bitmap, descriptor and superblock checksums verify. The five staged
+blocks are **0, 1, 2, 67 and 2074**. The namespace and other inode
+slices are untouched.
+
+Discarding the plan leaves the file empty, the input digest intact and
+zero device writes or flushes. Both path and inode write entry points
+refuse the casefold volume when the device advertises write support.
+This checkpoint covers planning. A payload transaction and Linux
+content readback remain to be verified.
+
+To repeat the exact test, append the following include in
+`src/fs/guarded_chmod/tests/create_calls.rs` in a scratch worktree.
+Set `FS_EXT4_STRICT_CASEFOLD_POST_CREATE` to the verified `recovered.img`,
+then run the pinned Cargo command below.
+
+```rust
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/strict_casefold_content_plan.rs"));
+```
+
+```sh
+cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_content_plan_is_read_only -- --exact --nocapture
+```
+
+Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-casefold-content-plan/`.
+The exact diagnostic and all **14** ordinary positional-write controls
+passed locally. The initial C suite stopped at scratch-path validation
+because the shared build cache retained an old checkout path. A fresh
+build directory passed all seven C controls, two inline integration
+controls, three journal sizing controls and two focused library controls.
+Formatting, library Clippy, provenance and whitespace checks passed.
+The [prior planning commit](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/48894749242)
+passed full CI. This source change has its own CI pending at push.
 
 ### Planning review and prior CI outcomes — 2026-12-09
 

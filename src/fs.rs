@@ -6458,7 +6458,7 @@ impl Filesystem {
         self.refuse_write()?;
         let r = r.into();
         let ino = r.ino;
-        let (inode, mut raw) = self.live_inode(r)?;
+        let (inode, raw) = self.live_inode(r)?;
         if !inode.is_file() {
             return Err(Error::InvalidArgument(
                 "pwrite target is not a regular file",
@@ -6477,14 +6477,10 @@ impl Filesystem {
         }
 
         let bs = self.sb.block_size() as u64;
-        let bs_usize = bs as usize;
-        let sectors_per_block = bs / 512;
         let len = data.len() as u64;
         let end = offset
             .checked_add(len)
             .ok_or(Error::InvalidArgument("pwrite: offset+len overflow"))?;
-        let first_lb = offset / bs;
-        let last_lb_excl = end.div_ceil(bs);
 
         // A pwrite journals its data blocks and its metadata in ONE
         // transaction, and a transaction has to fit in the journal: the
@@ -6510,6 +6506,28 @@ impl Filesystem {
             return Ok(after.size);
         }
 
+        let (buf, new_size) = self.stage_pwrite_chunk(ino, inode, raw, offset, end, data)?;
+        self.commit_block_buffer(buf)?;
+        Ok(new_size)
+    }
+
+    /// Plan one non-empty chunk using the verified live inode and checked end offset.
+    /// The caller handles write admission, journal sizing and commit.
+    fn stage_pwrite_chunk(
+        &self,
+        ino: u32,
+        inode: Inode,
+        mut raw: Vec<u8>,
+        offset: u64,
+        end: u64,
+        data: &[u8],
+    ) -> Result<(BlockBuffer, u64)> {
+        let bs = u64::from(self.sb.block_size());
+        let bs_usize = bs as usize;
+        let sectors_per_block = bs / 512;
+        let first_lb = offset / bs;
+        let last_lb_excl = end.div_ceil(bs);
+
         let mut buf = BlockBuffer::new(self.sb.block_size());
         // An inline file takes the write in place while the result fits in
         // the inode, and is converted to extents, its content in block 0,
@@ -6523,8 +6541,7 @@ impl Filesystem {
                 }
                 content[offset as usize..end as usize].copy_from_slice(data);
                 if self.buffer_store_inline_file(&mut buf, ino, &inode, &mut raw, &content)? {
-                    self.commit_block_buffer(buf)?;
-                    return Ok(content.len() as u64);
+                    return Ok((buf, content.len() as u64));
                 }
             }
             self.buffer_convert_inline_file(&mut buf, ino, &inode, &raw, true)?
@@ -6843,9 +6860,7 @@ impl Filesystem {
             self.buffer_patch_sb_counters(&mut buf, -(alloc_total_blocks as i64), 0)?;
         }
 
-        // Phase 5: commit everything atomically (journaled if available).
-        self.commit_block_buffer(buf)?;
-        Ok(new_size)
+        Ok((buf, new_size))
     }
 
     /// Buffer-friendly variant of `finalize_inode_after_write`: patches
