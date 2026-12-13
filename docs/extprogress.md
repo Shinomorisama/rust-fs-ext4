@@ -12,18 +12,18 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · check the sparse resize Windows sends before writing.**
-The [ordinary copy trace](#the-ordinary-windows-copy-has-a-callback-trace)
-shows `set_file_size(5123)` with allocation set to false immediately
-after create. This calls `fs_ext4_truncate` and reaches the sparse
-grow path. Reuse its inode update logic for a private plan on the strict
-empty-file fixture. Check that logical length becomes **5,123 bytes**
-with zero allocated sectors, no extent or bitmap change, the same
-inode and spelling, and reads returning zeros across both blocks.
-Compare with an independent Linux sparse grow in the pinned harness.
-Keep the existing 4 KiB checks and public casefold write refusal.
-Stop after recognizing the first Windows size change on that fixture.
-The 5,123-byte data write and modification-time update follow separately.
+**Next `do next` · write the 5,123-byte Windows payload after the sparse resize.**
+Recover the exact-source [sparse-resize comparison](#the-windows-resize-stages-a-sparse-file)
+from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
+Resolve any failed or missing resize evidence as the batch. After it
+passes, use the verified grown image as the common input for a private
+driver write and an independent Linux write. Follow the Windows trace
+with **5,123 bytes at offset zero**. Check all bytes including the
+**1,027-byte tail**, exactly two allocated data blocks, unchanged inode
+count, alias identity, original spelling and a clean filesystem.
+Keep the existing 4 KiB controls and public casefold write refusal.
+Stop after one content result. The traced modification-time update is
+a separate batch.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | The first 4 KiB plan checkpointed privately, and Linux verified its bytes and name. Live ownership, serialization and other namespace operations need qualification. |
+| 4 | Create and change files and directories | **Active.** Linux verified the private 4 KiB write and name. The first sparse resize comparison has its own focused run. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | **Active.** Ordinary copy, flush and release passed, and the native Windows trace identified the sparse resize before the first write. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
@@ -177,6 +177,35 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### The Windows resize stages a sparse file
+
+The [Windows trace](#the-ordinary-windows-copy-has-a-callback-trace)
+requested size **5,123** before the first write. The driver now shares
+the inode-byte builder for ordinary sparse growth and private staging.
+Ordinary growth keeps its existing commit path and the same checks.
+
+The private diagnostic used the verified empty image from
+[archive 16659102881](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49073608928/artifacts/16659102881),
+SHA-256 `3e94928c679aa012d892d409e2cf9fa89476ab74a2063edf56cff10db21c0469`.
+The plan changes only inode-table block **67** and preserves inode
+**1021**, its generation, name, links and extent root. The staged
+file reads as **5,123 zero bytes** with **zero sectors** and EOF
+immediately afterward. Neither logical block is mapped. The input
+digest and zero-write, zero-flush planning checks held. The public
+truncate and positional write paths still refuse the fixture.
+
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+compares the staged image with an independent Linux `ftruncate` on
+the same empty fixture. It requires matching cold alias-first
+readback, unchanged group and volume counts, two clean checker reports
+and the existing 4 KiB write and interruption controls. The
+exact-source comparison is pending at push. The
+[previous full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49098892954)
+passed on `3df5463`. The exact private test and all **13** ordinary
+truncate controls passed locally, along with formatting, example
+Clippy, workflow syntax, provenance and whitespace. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-casefold-sparse-grow/`.
 
 ### The ordinary Windows copy has a callback trace
 

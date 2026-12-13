@@ -33,9 +33,18 @@ elif phase == "write":
         assert os.fstat(stream.fileno()).st_size == 0
         assert os.pwrite(stream.fileno(), payload, 0) == len(payload)
         os.fsync(stream.fileno())
+elif phase == "grow":
+    with open(alias, "r+b", buffering=0) as stream:
+        assert os.fstat(stream.fileno()).st_size == 0
+        os.ftruncate(stream.fileno(), 5123)
+        os.fsync(stream.fileno())
 else:
-    assert phase in ("empty", "content")
-    expected = payload if phase == "content" else b""
+    assert phase in ("empty", "content", "grown")
+    expected, sectors, allocated = {
+        "empty": (b"", 0, 0),
+        "content": (payload, 8, 1),
+        "grown": (bytes(5123), 0, 0),
+    }[phase]
     # Open the alias first, before enumerating the directory or opening its stored name.
     with open(alias, "rb") as stream:
         actual = stream.read()
@@ -45,7 +54,7 @@ else:
         assert stream.read() == actual == expected
     assert stat.S_ISREG(exact.st_mode)
     assert exact.st_ino == through_alias.st_ino
-    assert (exact.st_nlink, exact.st_size, exact.st_blocks) == (1, len(expected), len(expected) // 512)
+    assert (exact.st_nlink, exact.st_size, exact.st_blocks) == (1, len(expected), sectors)
     assert "F" in flags(parent) and "I" not in flags(parent)
     assert sorted(os.listdir(parent)) == names
     directory = os.stat(parent)
@@ -60,10 +69,11 @@ else:
         "payload_sha256": hashlib.sha256(actual).hexdigest(),
         "free_inodes": free.f_ffree, "free_blocks": free.f_bfree,
     }
-    if phase == "content":
+    if phase != "empty":
         with open(os.path.join(os.path.dirname(os.environ["IMG"]), "empty.json")) as stream:
             empty = json.load(stream)
-        empty.update(size=4096, sectors=8, payload_sha256=hashlib.sha256(payload).hexdigest(),
-                     free_blocks=empty["free_blocks"] - 1)
+        empty.update(size=len(expected), sectors=sectors,
+                     payload_sha256=hashlib.sha256(expected).hexdigest(),
+                     free_blocks=empty["free_blocks"] - allocated)
         assert report == empty, (report, empty)
     print(json.dumps(report, sort_keys=True))

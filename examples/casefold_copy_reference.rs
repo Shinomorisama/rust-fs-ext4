@@ -294,6 +294,51 @@ fn recover_driver_content(dir: &Path, published: bool) {
 }
 
 #[cfg(unix)]
+fn compare_sparse_grow(dir: &Path) {
+    use std::fmt::Write as _;
+
+    let empty = dir.join("empty.img");
+    let before = fs::read(&empty).unwrap();
+    let sb = Superblock::parse(before[1024..2048].to_vec()).unwrap();
+    let reference = dir.join("linux-grown.img");
+    let reference = reference.to_str().unwrap();
+    fs::write(reference, &before).unwrap();
+    save(
+        dir,
+        "grow",
+        guest_kernel_write(reference, &content_guest("grow")),
+    );
+
+    let mut hashes = String::new();
+    for phase in ["linux-grown", "driver-grown"] {
+        let name = format!("{phase}.img");
+        let path = dir.join(&name);
+        let image = path.to_str().unwrap();
+        let finished = fs::read(image).unwrap();
+        save(
+            dir,
+            phase,
+            guest_kernel_read(image, &content_guest("grown")),
+        );
+        let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, phase);
+        assert_eq!(
+            (blocks, inodes),
+            (sb.free_blocks_count, sb.free_inodes_count)
+        );
+        assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
+        assert!(fs::read(image).unwrap() == finished);
+        writeln!(&mut hashes, "{}  {name}", sha256_hex(&finished)).unwrap();
+    }
+    assert_eq!(
+        fs::read(dir.join("linux-grown.json")).unwrap(),
+        fs::read(dir.join("driver-grown.json")).unwrap()
+    );
+    assert!(fs::read(&empty).unwrap() == before);
+    fs::write(dir.join("sparse-grow.sha256"), hashes).unwrap();
+    println!("Linux and the staged sparse grow agree on all 5123 bytes and zero allocated sectors");
+}
+
+#[cfg(unix)]
 fn main() {
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let mode = std::env::args().nth(1);
@@ -302,6 +347,7 @@ fn main() {
         Some("--journaled-content") => return compare_driver_content(&dir),
         Some("--recover-unpublished-content") => return recover_driver_content(&dir, false),
         Some("--recover-published-content") => return recover_driver_content(&dir, true),
+        Some("--sparse-grow") => return compare_sparse_grow(&dir),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),

@@ -2923,7 +2923,7 @@ impl Filesystem {
 
     pub fn apply_truncate_grow(&self, ino: u32, new_size: u64) -> Result<()> {
         self.refuse_write()?;
-        let (inode, mut raw) = self.read_inode_verified(ino)?;
+        let (inode, raw) = self.read_inode_verified(ino)?;
         Self::refuse_truncate_of(&inode)?;
         if new_size < inode.size {
             return Err(Error::InvalidArgument(
@@ -2936,6 +2936,18 @@ impl Filesystem {
         if inode.has_inline_data() {
             return self.truncate_inline_file(ino, &inode, raw, new_size);
         }
+        let raw = self.build_sparse_grow_inode(ino, &inode, raw, new_size)?;
+        self.commit_inode_write(ino, &raw)
+    }
+
+    /// Build the inode-only update after validating the grow on a non-inline file.
+    fn build_sparse_grow_inode(
+        &self,
+        ino: u32,
+        inode: &Inode,
+        mut raw: Vec<u8>,
+        new_size: u64,
+    ) -> Result<Vec<u8>> {
         Self::patch_inode_size_and_blocks(&mut raw, new_size, inode.blocks)?;
 
         let now = self.runtime.now_unix_seconds();
@@ -2943,7 +2955,7 @@ impl Filesystem {
         set_inode_time(&mut raw, InodeTime::Mtime, now);
 
         self.finalize_inode_raw(ino, inode.generation, &mut raw)?;
-        self.commit_inode_write(ino, &raw)
+        Ok(raw)
     }
 
     /// Phase 2.2: `fallocate(FALLOC_FL_KEEP_SIZE)` — preallocate blocks

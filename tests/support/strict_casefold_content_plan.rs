@@ -26,6 +26,7 @@ fn strict_casefold_content_plan_and_optional_checkpoint() {
     assert!(inode.is_file() && inode.has_extents());
     assert_eq!((inode.size, inode.blocks, inode.links_count), (0, 0, 1));
     let generation = inode.generation;
+    let grown = plan_strict_content_grow(&fs, &original, ino, &inode, raw.clone());
     // The first 4 KiB of COPY_PAYLOAD in tests/c_smoke/winfsp_checked.py.
     let payload: Vec<_> = (0..4096).map(|i| ((i * 29 + 7) % 256) as u8).collect();
     let (buf, size) = fs
@@ -103,6 +104,10 @@ fn strict_casefold_content_plan_and_optional_checkpoint() {
         fs.apply_pwrite_ino(InodeRef::new(ino, generation), 0, &payload)
             .unwrap_err()
     ));
+    assert!(casefold_refusal(
+        fs.apply_truncate_ino(InodeRef::new(ino, generation), 5123)
+            .unwrap_err()
+    ));
     dev.writable.store(false, Ordering::SeqCst);
     assert_eq!(fs.read_inode_verified(ino).unwrap().0.size, 0);
     let live = fs.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
@@ -115,11 +120,67 @@ fn strict_casefold_content_plan_and_optional_checkpoint() {
     println!("inode={ino} bytes={size} sectors=8 physical={physical} staged_blocks={expected:?} writes=0 flushes=0");
 
     if let Some(output) = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT") {
-        checkpoint_strict_content(&fs, &original, buf, std::path::Path::new(&output));
+        use std::io::Write;
+        let output = std::path::Path::new(&output);
+        let mut image = std::fs::File::create_new(output.join("driver-grown.img")).unwrap();
+        image.write_all(&grown).unwrap();
+        image.sync_all().unwrap();
+        checkpoint_strict_content(&fs, &original, buf, output);
     }
     drop(fs);
     assert_eq!(dev.counts()[1..3], [0, 0]);
     assert!(dev.bytes() == original);
+}
+
+fn plan_strict_content_grow(
+    fs: &Filesystem,
+    original: &[u8],
+    ino: u32,
+    inode: &Inode,
+    raw: Vec<u8>,
+) -> Vec<u8> {
+    const SIZE: usize = 5123;
+    let updated = fs
+        .build_sparse_grow_inode(ino, inode, raw, SIZE as u64)
+        .unwrap();
+    let mut plan = BlockBuffer::new(fs.sb.block_size());
+    fs.buffer_write_inode(&mut plan, ino, &updated).unwrap();
+    let (block, offset) = bgd::locate_inode(&fs.sb, &fs.groups, ino).unwrap();
+    assert_eq!(plan.dirty.len(), 1);
+    let staged = &plan.dirty[&block];
+    let live = fs.read_block(block).unwrap();
+    let offset = offset as usize;
+    let end = offset + usize::from(fs.sb.inode_size);
+    assert!(staged[..offset] == live[..offset] && staged[end..] == live[end..]);
+    let (child, _) = fs.buffered_inode_verified(&plan, ino).unwrap();
+    assert_eq!(
+        (child.size, child.blocks, child.links_count),
+        (SIZE as u64, 0, 1)
+    );
+    assert_eq!(child.generation, inode.generation);
+    assert_eq!(child.block, inode.block);
+
+    let mut grown = original.to_vec();
+    let start = block as usize * 4096;
+    grown[start..start + 4096].copy_from_slice(staged);
+    let view = Filesystem::mount_lazy(strict_content_device(&grown, false)).unwrap();
+    let inode_ref = InodeRef::new(ino, inode.generation);
+    let mut bytes = vec![0xff; SIZE + 1];
+    assert_eq!(view.read_ino(inode_ref, 0, &mut bytes).unwrap(), SIZE);
+    assert!(bytes[..SIZE].iter().all(|&byte| byte == 0));
+    assert_eq!(bytes[SIZE], 0xff);
+    assert_eq!(view.map_inode_logical(&child, 0).unwrap(), None);
+    assert_eq!(view.map_inode_logical(&child, 1).unwrap(), None);
+    let parent = view.lookup_path_bytes(b"/fold_small").unwrap();
+    let alias = view.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
+    assert_eq!(
+        (alias.inode, alias.name.as_slice()),
+        (ino, b"Copy-Probe.bin".as_slice())
+    );
+    println!(
+        "Sparse grow plan: inode {ino}, size {SIZE}, sectors 0, only inode-table block {block}"
+    );
+    grown
 }
 
 fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {
