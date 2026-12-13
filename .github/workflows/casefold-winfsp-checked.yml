@@ -9,11 +9,15 @@ on:
   workflow_dispatch:
     inputs:
       adapter_patch:
-        description: Verified adapter patch, encoded as base64
+        description: Verified adapter patch, encoded as base64. Use gzip before encoding in trace mode.
         required: true
         type: string
       casefold:
         description: Check casefold refusal and read-only lookup
+        type: boolean
+        default: false
+      trace_copy:
+        description: Trace a native Windows file copy on the ordinary checked image
         type: boolean
         default: false
 
@@ -37,7 +41,7 @@ jobs:
     timeout-minutes: 25
     env:
       ADAPTER_SHA: 393665e6cf7277422385154deeb8d2e4401dfa93
-      PATCH_SHA: ffbe8674b30cc91fc24aae70d43eecdf61e307be53197e30a4457c852bbfe9ab
+      PATCH_SHA: ${{ inputs.trace_copy && '11a8a16fc3f6f2cabeefba845dbfd784ea1c8172ba11bc954f1b86bbd2fc0163' || 'ffbe8674b30cc91fc24aae70d43eecdf61e307be53197e30a4457c852bbfe9ab' }}
       CORE_SHA: f62c1173141ab21f37eec8708682009e2aa6e760
     steps:
       - uses: actions/checkout@v4
@@ -75,14 +79,22 @@ jobs:
         working-directory: windows/ext4-win-driver
         env:
           ADAPTER_PATCH: ${{ inputs.adapter_patch }}
+          TRACE_COPY: ${{ inputs.trace_copy }}
         run: |
           import base64
+          import gzip
           import hashlib
+          from io import BytesIO
           import os
           from pathlib import Path
           import subprocess
 
           data = base64.b64decode(os.environ.pop("ADAPTER_PATCH"), validate=True)
+          if os.environ["TRACE_COPY"] == "true":
+              with gzip.GzipFile(fileobj=BytesIO(data)) as encoded:
+                  data = encoded.read(65537)
+              if len(data) > 65536:
+                  raise RuntimeError("Decoded adapter patch exceeds 64 KiB")
           if hashlib.sha256(data).hexdigest() != os.environ["PATCH_SHA"]:
               raise RuntimeError("Adapter patch digest mismatch")
           revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -126,6 +138,7 @@ jobs:
         shell: pwsh
         env:
           CASEFOLD_PROBE: ${{ inputs.casefold }}
+          TRACE_COPY: ${{ inputs.trace_copy }}
         run: |
           $ErrorActionPreference = 'Stop'
           $bin = Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin'
@@ -139,6 +152,7 @@ jobs:
             "$env:RUNNER_TEMP/winfsp-checked"
           )
           if ($env:CASEFOLD_PROBE -eq 'true') { $probeArgs += '--casefold' }
+          if ($env:TRACE_COPY -eq 'true') { $probeArgs += '--trace-copy' }
           python probe-source/tests/c_smoke/winfsp_checked.py @probeArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -146,7 +160,7 @@ jobs:
         if: always() && steps.build.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.casefold && 'winfsp-checked-casefold' || 'winfsp-checked-image' }}
+          name: ${{ inputs.trace_copy && 'winfsp-checked-trace' || inputs.casefold && 'winfsp-checked-casefold' || 'winfsp-checked-image' }}
           path: ${{ runner.temp }}/winfsp-checked/
           if-no-files-found: error
           retention-days: 30

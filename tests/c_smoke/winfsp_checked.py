@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from checked_recovery import ARCHIVE_SHA, REFERENCE_SHA
@@ -17,6 +18,7 @@ from checked_recovery import ARCHIVE_SHA, REFERENCE_SHA
 DRIVE = "X:"
 DRIVE_MASK = 1 << (ord("X") - ord("A"))
 COPY_NAME = "winfsp-checked.bin"
+TRACE_NAME = "winfsp-traced.bin"
 COPY_PAYLOAD = bytes((index * 29 + 7) % 256 for index in range(5123))
 CASEFOLD_ARCHIVE_SHA = "23e943bf9b34b026196fa2aeecb4ea6c9e4f2a528b02d424bf39de1dabff9e18"
 CASEFOLD_IMAGE_SHA = "a0dabe3454a67b1ba1fe7bb4f880974a518501cb23f419f34886a4d29a5f8b3e"
@@ -110,7 +112,55 @@ def mounted(kernel, command, access, transcript):
     require(kernel.GetLogicalDrives() & DRIVE_MASK == 0, "WinFsp drive is still mounted")
 
 
-def exercise(executable, image, expected, output):
+def native_copy(kernel, root, output):
+    kernel.CopyFileW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int)
+    kernel.CopyFileW.restype = ctypes.c_int
+    destination = root / TRACE_NAME
+    with TemporaryDirectory(dir=output) as directory:
+        source = Path(directory) / "source.bin"
+        source.write_bytes(COPY_PAYLOAD)
+        if not kernel.CopyFileW(str(source), str(destination), True):
+            raise ctypes.WinError(ctypes.get_last_error())
+    with destination.open("r+b") as handle:
+        os.fsync(handle.fileno())
+    actual = destination.read_bytes()
+    require(actual == COPY_PAYLOAD, "CopyFileW read-back differs")
+    (output / TRACE_NAME).write_bytes(actual)
+
+
+def check_copy_trace(output):
+    prefix = "copy-trace "
+    lines = [
+        line.removeprefix(prefix)
+        for line in (output / "mount.log").read_text(encoding="utf-8").splitlines()
+        if line.startswith(prefix)
+    ]
+    (output / "copy-trace.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    events = [dict(field.split("=", 1) for field in line.split()) for line in lines]
+
+    def completed(event, operation):
+        return event["op"] == operation and event["status"] == "0x00000000"
+
+    creates = [i for i, event in enumerate(events) if completed(event, "create")]
+    writes = [(i, event) for i, event in enumerate(events) if completed(event, "pwrite")]
+    require(len(creates) == 1 and writes, "The trace lacks a fresh create or data write")
+    covered = bytearray(len(COPY_PAYLOAD))
+    for i, event in writes:
+        first = int(event["offset"])
+        length = int(event["written"])
+        require(creates[0] < i and 0 <= first < first + length <= len(covered),
+                "The trace write range or order differs")
+        covered[first:first + length] = b"\x01" * length
+    require(all(covered), "The trace does not cover the whole copied file")
+    flushes = [i for i, event in enumerate(events) if completed(event, "flush")
+               and event["scope"] == "file" and i > writes[-1][0]]
+    finishes = [i for i, event in enumerate(events)
+                if event["op"] == "finish" and event["status"] == "ok"]
+    require(flushes and len(finishes) == 1 and flushes[0] < finishes[0],
+            "The trace lacks file flush followed by checked release")
+
+
+def exercise(executable, image, expected, output, trace_copy=False):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     command = [str(executable), "mount", str(image), "--drive", DRIVE, "--checked"]
     with mounted(kernel, command, "RW", output / "mount.log") as root:
@@ -127,6 +177,8 @@ def exercise(executable, image, expected, output):
             os.fsync(handle.fileno())
         require(copy.read_bytes() == COPY_PAYLOAD, "WinFsp read-back differs")
         (output / COPY_NAME).write_bytes(COPY_PAYLOAD)
+        if trace_copy:
+            native_copy(kernel, root, output)
 
 
 def exercise_casefold(executable, image, output):
@@ -184,30 +236,36 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--casefold", action="store_true")
+    parser.add_argument("--trace-copy", action="store_true")
     args = parser.parse_args()
+    if args.casefold and args.trace_copy:
+        parser.error("--trace-copy requires the ordinary image")
     executable = args.executable.resolve(strict=True)
     if args.casefold:
         image = casefold_fixture(args.archive, args.output)
         verdict = exercise_casefold(executable, image, args.output)
     else:
-        verdict = checked_release(executable, args.archive, args.output)
+        verdict = checked_release(executable, args.archive, args.output, args.trace_copy)
     (args.output / "verdict.txt").write_text(verdict, encoding="utf-8")
     print(verdict, end="", flush=True)
 
 
-def checked_release(executable, archive, output):
+def checked_release(executable, archive, output, trace_copy=False):
     image, expected = fixture(archive, output)
-    exercise(executable, image, expected, output)
+    exercise(executable, image, expected, output, trace_copy)
     with image.open("rb") as finished:
         finished.seek(1024)
         superblock = finished.read(1024)
     require(len(superblock) == 1024 and superblock[0x60] & 4 == 0 and superblock[0x3A] & 1,
             "Checked release did not leave a clean filesystem superblock")
+    if trace_copy:
+        check_copy_trace(output)
     return (
         "WinFsp recovered the archived file, wrote and flushed the new file, "
         "and completed checked release.\n"
         f"Image SHA-256 {sha256(image)}\n"
         f"File SHA-256 {hashlib.sha256(COPY_PAYLOAD).hexdigest()}\n"
+        + ("CopyFileW trace covers the copied file, flush and checked release.\n" if trace_copy else "")
     )
 
 

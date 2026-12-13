@@ -12,16 +12,17 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · Stage 7 · trace one ordinary Windows file copy.**
-Start with the [restored WinFsp baseline](#the-ordinary-windows-copy-baseline-runs-again),
-the exact pinned adapter and the verified ordinary fixture. Add
-test-only callback logging in a scratch adapter checkout. Trace one
-Windows file copy to a fresh destination on the checked mount.
-Record the calls, offsets, lengths, statuses, flush and release.
-Keep the existing exclusive-create probe and require the payload
-hash, successful checked release and drive removal in the traced
-run. Stop after one verified trace or a specific blocker. Use the
-trace to identify the next casefold operation that needs support.
+**Next `do next` · exercise the Windows copy data in the strict profile.**
+Recover the exact-source checked WinFsp result for the
+[ordinary copy trace](#the-ordinary-windows-copy-has-a-callback-trace).
+Resolve any failure or missing evidence from that run as the batch.
+Once the trace passes, identify the first data operation it sent after
+create. Use its offset and length to extend the private strict casefold
+copy past 4 KiB. Compare the **5,123-byte** payload, including the final
+**1,027 bytes**, against Linux in the pinned harness. Keep the existing
+4 KiB checks and public write refusal. Stop after one verified content
+comparison. Use the observed size and metadata callbacks to plan their
+own checks.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -48,7 +49,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | The first 4 KiB plan checkpointed privately, and Linux verified its bytes and name. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary Windows VM copy, flush and release baseline has been reproduced. The earlier ordinary image passed cold Linux readback. Strict casefold passed refusal and read-only checks. Callback tracing, writable casefold and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary Windows VM copy, flush and release baseline has been reproduced. The native-copy trace has its own Windows run. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -175,6 +176,28 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### The ordinary Windows copy has a callback trace
+
+The [checked workflow](../.github/workflows/casefold-winfsp-checked.yml)
+now accepts `trace_copy` for the ordinary fixture. The test-only
+adapter patch applies to `393665e` in the runner's temporary
+checkout. Its decoded SHA-256 is
+`11a8a16fc3f6f2cabeefba845dbfd784ea1c8172ba11bc954f1b86bbd2fc0163`.
+For trace dispatch the input is gzip-compressed before base64 encoding.
+The workflow verifies its decoded digest before applying it. The
+local patch and compressed copy are under
+`casefold-evidence/checked-recovery-admission/winfsp-copy-trace/`.
+
+The [probe](../tests/c_smoke/winfsp_checked.py) retains the exclusive
+create control, then copies a separate 5,123-byte source with
+`CopyFileW` into a fresh destination, flushes it, checks every byte
+and releases the drive. It verifies that the trace covers a create,
+all written bytes, file flush and checked release. The trace also
+retains size, attribute, timestamp and related callbacks if called.
+The focused result for the current source is pending at dispatch.
+Local syntax and trace acceptance checks passed. Missing data, flush
+and successful release each fail the trace check.
 
 ### The ordinary Windows copy baseline runs again
 
