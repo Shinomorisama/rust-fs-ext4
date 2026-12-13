@@ -12,21 +12,19 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · restore the full CI output checks.**
-First recover the exact-source [strict copy workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw)
-result for the [published content interruption](#the-published-content-log-is-ready-for-replay).
-If that comparison is blocked or failed, resolve it as the batch.
-Once it passes, recover the latest native and guest whole-suite logs
-and identify any failed output checks. Use these logs and the prior
-failures to measure the smallest practical limits. Update only limits
-with a measured overrun on an otherwise passing suite.
+**Next `do next` · Stage 7 · restore the ordinary Windows copy baseline.**
+Check the [full CI runs for this branch](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/ci.yml?query=branch%3Acasefold-rw)
+and record the exact result if available. For the
+[checked WinFsp workflow](../.github/workflows/casefold-winfsp-checked.yml),
+recover the verified adapter patch and ordinary disposable image. Use
+the pinned adapter, expected patch digest and checked image from the
+[last successful Windows run](#winfsp-checked-replay-write-and-release-pass-windows-vm--2026-11-23).
+Keep any adapter changes in a scratch checkout.
 
-Replay the same saved logs through the old and proposed limits.
-Check the executed test names, pass counts and existing floors, and
-preserve the test commands and the checks on test execution. Stop
-after the reproduced limit failure and its verified correction.
-If the latest full CI passes, record its evidence and skip the limit
-change. The ordinary Windows copy trace follows this gate check.
+Run the existing checked Windows probe for file copy, flush and release
+once the inputs verify. Record one confirmed baseline or the specific
+missing input and its recovery options. The call trace and any casefold
+write changes are separate batches.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -52,7 +50,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | The first 4 KiB plan checkpointed privately, and Linux verified its bytes and name. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | **Active.** Linux verified both sides of empty-create journal publication, a completed content write and an unpublished content interruption. The published content interruption has its own focused run. Later failures, checked release and admission remain open. |
+| 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | Ordinary image passed WinFsp → cold Linux. Strict casefold passed refusal and read-only checks. Writable casefold, installed adapter, partition and hardware remain open. |
 
 ## Route to a working card
@@ -170,15 +168,47 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    remote checks pending for that tip. Save the exact pushed SHA and run IDs
    immediately in local evidence and the closing report. On resume, recover
    runs by SHA and fold the conclusions into the next substantive update.
-   Avoid a second push solely to record a run number. The [copy workflow](../.github/workflows/casefold-copy-reference.yml)
-   currently triggers on its workflow, example and support file. A change
-   to `src/fs.rs` alone does not run that comparison. When adding the
-   reproducible comparison, cover its production inputs in the trigger.
+   Avoid a second push solely to record a run number. The
+   [copy workflow](../.github/workflows/casefold-copy-reference.yml)
+   triggers on its workflow, example, support files and selected
+   production inputs including `src/fs.rs`.
 4. Record one result, evidence links, unrun or failed checks and one exact
    next action here. Pause for the next `do next`. Measure progress by
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### Saved whole-suite logs verify the output limit adjustment
+
+The published content interruption passed
+[focused run 49093576106](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49093576106)
+at `7bbbe06`. Its [verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49093576106/artifacts/16667467517)
+matches the completed Linux and driver reports. Linux recovered all
+4,096 bytes with one allocated block, preserved both spellings and
+cleared RECOVER. The non-repairing checker passed all five phases.
+
+Eight retained native and guest logs from runs **48894749242**,
+**49043670155**, **49052794627** and **49073608927** match their archive
+digests and retain exactly **2,582 passes** and the same existing
+ignored test. The passing and ignored test-name counts match across
+all eight logs. The latest focused source's
+[full run 49093576114](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49093576114)
+was still running when the archived measurements were taken.
+
+| Tier | Highest measured lines and bytes across saved runs | Old limit | New limit |
+|---|---:|---:|---:|
+| Native whole suite | 4,042 / 250,676 | 4,040 / 251,000 | 4,050 / 251,000 |
+| Guest whole suite | 4,211 / 260,180 | 4,210 / 260,000 | 4,220 / 261,000 |
+
+The witness [native archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49052794627/artifacts/16652487645)
+exceeds the old native line limit. The [guest line witness](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49073608927/artifacts/16660962211)
+exceeds both old guest limits and the
+[guest byte witness](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49052794627/artifacts/16653707164)
+printed 260,180 bytes. The real wrapper reproduced each overflow with
+exit 65. The new limits accept all eight unchanged logs with the
+existing 1,060-test floor, and the output-budget contract test passes.
+Test commands, selection and output are unchanged. The repair's live
+full CI is pending at push.
 
 ### The published content log is ready for replay
 

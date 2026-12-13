@@ -832,7 +832,12 @@ tasks:
         # 2,573 successes produced 4,201 lines / 259,194 bytes. Either old
         # cap alone returns 65 on the saved log. The next ten-line and
         # thousand-byte limits accept the identical log at floor 1,060.
-        scripts/tier.sh test:vm vm 4210 260000 -- \
+        # The casefold whole guest suite retains all 2,582 passes and one
+        # existing ignored test. Run 49073608927 (artifact 16660962211)
+        # measured 4,211 lines / 260,009 bytes. Run 49052794627 (artifact
+        # 16653707164) measured 260,180 bytes. Identical replay passes at
+        # 4,220 / 261,000 with the same executed-test floor.
+        scripts/tier.sh test:vm vm 4220 261000 -- \
           ../fs-linux-test-harness/scripts/vm.sh guest-test $guest_args
         bash scripts/core.sh test-floor vm 1060
 
@@ -890,7 +895,11 @@ tasks:
       # 15919541540: all 2,580 passes produce 4,038 lines / 250,169 bytes.
       # Exact archived-log replay exits 65 at 250,000 bytes and passes
       # at 251,000 with the same line cap, output and executed-test floor.
-      - 'scripts/tier.sh "test:native (whole suite, release)" suite 4040 251000 -- scripts/test.sh --locked --release'
+      # Run 49052794627 (artifact 16652487645) retained all 2,582 passes
+      # and the existing ignored test at 4,042 lines / 250,676 bytes.
+      # Identical replay passes at 4,050 lines with the same byte cap
+      # and executed-test floor.
+      - 'scripts/tier.sh "test:native (whole suite, release)" suite 4050 251000 -- scripts/test.sh --locked --release'
       - 'bash scripts/core.sh test-floor suite 1060'
       - task: test:scripts
       # The command-line tools, built and staged from this checkout, then
