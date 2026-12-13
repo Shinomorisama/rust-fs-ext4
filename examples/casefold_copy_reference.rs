@@ -232,9 +232,14 @@ fn compare_driver_content(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn recover_unpublished_content(dir: &Path) {
-    let interrupted = dir.join("driver-unpublished.img");
-    let recovered = dir.join("recovered-empty.img");
+fn recover_driver_content(dir: &Path, published: bool) {
+    let (boundary, phase) = if published {
+        ("published", "content")
+    } else {
+        ("unpublished", "empty")
+    };
+    let interrupted = dir.join(format!("driver-{boundary}.img"));
+    let recovered = dir.join(format!("recovered-{phase}.img"));
     let recovered = recovered.to_str().unwrap();
     let before = fs::read(&interrupted).unwrap();
     let dirty = Superblock::parse(before[1024..2048].to_vec()).unwrap();
@@ -244,18 +249,27 @@ fn recover_unpublished_content(dir: &Path) {
     );
     fs::write(recovered, &before).unwrap();
 
-    let guest = content_guest("empty");
-    save(dir, "replay-empty", guest_kernel_write(recovered, &guest));
+    let guest = content_guest(phase);
+    let replay_report = format!("replay-{phase}");
+    let cold_report = format!("cold-{phase}");
+    save(dir, &replay_report, guest_kernel_write(recovered, &guest));
     let finished = fs::read(recovered).unwrap();
-    save(dir, "cold-empty", guest_kernel_read(recovered, &guest));
-    let expected = fs::read(dir.join("empty.json")).unwrap();
-    for name in ["replay-empty.json", "cold-empty.json"] {
-        assert_eq!(fs::read(dir.join(name)).unwrap(), expected, "{name}");
+    save(dir, &cold_report, guest_kernel_read(recovered, &guest));
+    let expected = fs::read(dir.join(format!("{phase}.json"))).unwrap();
+    if published {
+        assert_eq!(fs::read(dir.join("driver-content.json")).unwrap(), expected);
     }
-    let empty = fs::read(dir.join("empty.img")).unwrap();
-    let reference = Superblock::parse(empty[1024..2048].to_vec()).unwrap();
+    for report in [replay_report, cold_report] {
+        assert_eq!(
+            fs::read(dir.join(format!("{report}.json"))).unwrap(),
+            expected,
+            "{report}"
+        );
+    }
+    let reference_image = fs::read(dir.join(format!("{phase}.img"))).unwrap();
+    let reference = Superblock::parse(reference_image[1024..2048].to_vec()).unwrap();
     let (blocks, inodes, group_blocks, group_inodes) =
-        check_reference_image(recovered, dir, "recovered-empty");
+        check_reference_image(recovered, dir, &format!("recovered-{phase}"));
     assert_eq!(
         (blocks, inodes),
         (reference.free_blocks_count, reference.free_inodes_count)
@@ -264,15 +278,19 @@ fn recover_unpublished_content(dir: &Path) {
     assert!(fs::read(recovered).unwrap() == finished);
     assert!(fs::read(&interrupted).unwrap() == before);
     fs::write(
-        dir.join("unpublished-content.sha256"),
+        dir.join(format!("{boundary}-content.sha256")),
         format!(
-            "{}  driver-unpublished.img\n{}  recovered-empty.img\n",
+            "{}  driver-{boundary}.img\n{}  recovered-{phase}.img\n",
             sha256_hex(&before),
             sha256_hex(&finished)
         ),
     )
     .unwrap();
-    println!("Linux keeps the file empty after an unpublished content transaction");
+    if published {
+        println!("Linux recovers the full payload after a published content transaction");
+    } else {
+        println!("Linux keeps the file empty after an unpublished content transaction");
+    }
 }
 
 #[cfg(unix)]
@@ -282,7 +300,8 @@ fn main() {
     let (kind, phase) = match mode.as_deref() {
         Some("--content-reference") => return content_reference(&dir),
         Some("--journaled-content") => return compare_driver_content(&dir),
-        Some("--recover-unpublished-content") => return recover_unpublished_content(&dir),
+        Some("--recover-unpublished-content") => return recover_driver_content(&dir, false),
+        Some("--recover-published-content") => return recover_driver_content(&dir, true),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),

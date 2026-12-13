@@ -195,11 +195,25 @@ fn checkpoint_strict_content(
         .iter()
         .all(|block| journal_blocks.contains(block)));
 
-    let unpublished = stop_before_content_publication(fs, original, &transaction, &journal_blocks);
+    let unpublished = interrupt_strict_content(
+        fs,
+        original,
+        &transaction,
+        &journal_blocks,
+        ContentCut::BeforePublication,
+    );
+    let published = interrupt_strict_content(
+        fs,
+        original,
+        &transaction,
+        &journal_blocks,
+        ContentCut::AfterPublication,
+    );
     for (name, image) in [
         ("driver-staged.img", staged),
         ("driver-content.img", journaled),
         ("driver-unpublished.img", unpublished),
+        ("driver-published.img", published),
     ] {
         let mut file = std::fs::File::create_new(output.join(name)).unwrap();
         file.write_all(&image).unwrap();
@@ -211,30 +225,37 @@ fn checkpoint_strict_content(
     );
 }
 
-fn stop_before_content_publication(
+enum ContentCut {
+    BeforePublication,
+    AfterPublication,
+}
+
+fn interrupt_strict_content(
     fs: &Filesystem,
     original: &[u8],
     transaction: &crate::transaction::Transaction,
     journal_blocks: &[u64],
+    cut: ContentCut,
 ) -> Vec<u8> {
     use crate::jbd2::{journal_block_to_physical, read_checked_recovery_superblock};
     use crate::journal_writer::JournalWriter;
 
-    const STOP: &str = "stop before publishing the content journal cursor";
+    const STOP: &str = "stop at the content journal boundary";
 
-    struct StopBeforeCursor<'a> {
+    struct StopAfterFlush<'a> {
         target: &'a Device,
-        cursor_offset: u64,
+        flushes: usize,
+        next_offset: u64,
     }
 
-    impl BlockDevice for StopBeforeCursor<'_> {
+    impl BlockDevice for StopAfterFlush<'_> {
         fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
             self.target.read_at(offset, bytes)
         }
 
         fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
-            if self.target.counts()[2] == 1 {
-                assert_eq!((offset, bytes.len()), (self.cursor_offset, 4096));
+            if self.target.counts()[2] == self.flushes {
+                assert_eq!((offset, bytes.len()), (self.next_offset, 4096));
                 return Err(std::io::Error::other(STOP).into());
             }
             self.target.write_at(offset, bytes)
@@ -253,17 +274,25 @@ fn stop_before_content_publication(
         }
     }
 
+    let (name, start, flush_limit, next_block) = match cut {
+        ContentCut::BeforePublication => ("Unpublished", 0, 1, journal_blocks[0]),
+        ContentCut::AfterPublication => ("Published", 1, 2, transaction.writes[0].fs_block),
+    };
     let target = strict_content_device(original, true);
-    let boundary = StopBeforeCursor {
+    let boundary = StopAfterFlush {
         target: target.as_ref(),
-        cursor_offset: journal_blocks[0] * 4096,
+        flushes: flush_limit,
+        next_offset: next_block * 4096,
     };
     let mut writer = JournalWriter::open(fs).unwrap().unwrap();
     let error = writer.commit(&boundary, transaction).unwrap_err();
     assert!(matches!(error, Error::Io(err) if err.to_string() == STOP));
     assert!(!writer.is_healthy());
     let [_, writes, flushes, _] = target.counts();
-    assert_eq!((writes, flushes), (journal_blocks.len(), 1));
+    assert_eq!(
+        (writes, flushes),
+        (journal_blocks.len() - 1 + flush_limit, flush_limit)
+    );
 
     target.writable.store(false, Ordering::SeqCst);
     let reopened = Filesystem::mount_lazy(target.clone()).unwrap();
@@ -275,16 +304,20 @@ fn stop_before_content_publication(
     let cursor = read_checked_recovery_superblock(&reopened)
         .unwrap()
         .unwrap();
-    assert_eq!((cursor.start, cursor.sequence), (0, transaction.sequence));
-    assert!(cursor.uses_csum_v3() && cursor.uses_64bit());
-    let actual = crate::journal::walk(&reopened, &cursor).unwrap();
-    assert!(
-        actual.writes.is_empty() && actual.revokes.is_empty() && actual.next_sequence.is_none()
+    assert_eq!(
+        (cursor.start, cursor.sequence),
+        (start, transaction.sequence)
     );
-
-    // Inspect the durable log using a cursor that is never written to the device.
+    assert!(cursor.uses_csum_v3() && cursor.uses_64bit());
     let mut inspection = cursor.clone();
-    inspection.start = 1;
+    if start == 0 {
+        let actual = crate::journal::walk(&reopened, &cursor).unwrap();
+        assert!(
+            actual.writes.is_empty() && actual.revokes.is_empty() && actual.next_sequence.is_none()
+        );
+        // Inspect the unpublished log with a cursor kept only in memory.
+        inspection.start = 1;
+    }
     let logged = crate::journal::walk(&reopened, &inspection).unwrap();
     assert_eq!(logged.last_commit, transaction.sequence);
     assert!(logged.revokes.is_empty());
@@ -318,9 +351,9 @@ fn stop_before_content_publication(
         .enumerate()
         .filter_map(|(i, (actual, expected))| (actual != expected).then_some(i as u64))
         .collect();
-    assert_eq!(changes, journal_blocks[1..]);
+    assert_eq!(changes, journal_blocks[usize::from(start == 0)..]);
     println!(
-        "Unpublished content: {writes} writes, {flushes} flush, sequence {}, cursor {}, durable log blocks {changes:?}",
+        "{name} content: {writes} writes, {flushes} flushes, sequence {}, cursor {}, journal differences {changes:?}",
         cursor.sequence, cursor.start
     );
     interrupted

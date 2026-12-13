@@ -57,7 +57,7 @@ jobs:
           git rev-parse HEAD > "$evidence/source-commit.txt"
           cp test-disks/casefold-oracle-profile.json "$evidence/oracle-profile.json"
 
-      - name: Check completed and unpublished driver content in Linux
+      - name: Check completed and interrupted driver content in Linux
         id: content
         if: inputs.replay_unpublished != true
         run: |
@@ -78,15 +78,18 @@ jobs:
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/driver-plan.log
             target/debug/examples/casefold_copy_reference --journaled-content
             target/debug/examples/casefold_copy_reference --recover-unpublished-content
+            target/debug/examples/casefold_copy_reference --recover-published-content
           ' 2>&1 | tee tmp/strict-casefold-copy/session.log
           (
             cd tmp/strict-casefold-copy
             sha256sum -c images.sha256
             sha256sum -c driver-content.sha256
             sha256sum -c unpublished-content.sha256
+            sha256sum -c published-content.sha256
             grep -Fxq 'Linux content reference passed: alias-first readback, one allocated block and two clean images' session.log
             grep -Fxq 'Driver content matches the cold Linux reference' session.log
             grep -Fxq 'Linux keeps the file empty after an unpublished content transaction' session.log
+            grep -Fxq 'Linux recovers the full payload after a published content transaction' session.log
           )
 
       - name: Verify the archived strict fixture

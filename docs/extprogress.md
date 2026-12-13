@@ -12,21 +12,21 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · Stage 6 · interrupt after publishing the content write.**
+**Next `do next` · restore the full CI output checks.**
 First recover the exact-source [strict copy workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw)
-result for the [unpublished content interruption](#the-content-log-flush-precedes-publication).
+result for the [published content interruption](#the-published-content-log-is-ready-for-replay).
 If that comparison is blocked or failed, resolve it as the batch.
-Once it passes, use the same empty-file input and private content plan.
+Once it passes, recover the latest native and guest whole-suite logs
+and identify any failed output checks. Use these logs and the prior
+failures to measure the smallest practical limits. Update only limits
+with a measured overrun on an otherwise passing suite.
 
-On a disposable device, stop after the pending cursor is flushed and
-before forwarding the first home-block write. The on-disk cursor
-must expose exactly the staged writes for replay. The home blocks
-must still match the empty image except for RECOVER and its checksum.
-Recover with the pinned Linux VM and check a separate cold mount.
-Require the full 4,096-byte payload, one data block, unchanged inode
-count and the same alias identity and stored spelling. Compare with
-the completed Linux and driver copies. Check journal cleanup and all
-five non-repairing checker passes. Pause after this one interruption.
+Replay the same saved logs through the old and proposed limits.
+Check the executed test names, pass counts and existing floors, and
+preserve the test commands and the checks on test execution. Stop
+after the reproduced limit failure and its verified correction.
+If the latest full CI passes, record its evidence and skip the limit
+change. The ordinary Windows copy trace follows this gate check.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -52,7 +52,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | The first 4 KiB plan checkpointed privately, and Linux verified its bytes and name. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | **Active.** Linux verified both sides of empty-create journal publication and a completed content write. The unpublished content interruption has its own focused run. Published content, later failures, checked release and admission remain open. |
+| 6 | Recover interruptions and admit writes safely | **Active.** Linux verified both sides of empty-create journal publication, a completed content write and an unpublished content interruption. The published content interruption has its own focused run. Later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | Ordinary image passed WinFsp → cold Linux. Strict casefold passed refusal and read-only checks. Writable casefold, installed adapter, partition and hardware remain open. |
 
 ## Route to a working card
@@ -179,6 +179,35 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### The published content log is ready for replay
+
+The unpublished interruption passed in
+[run 49073608928](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49073608928)
+at `ad6b205`. Its [verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49073608928/artifacts/16659102881)
+supplied the empty image for the local test. The empty image SHA-256
+is `3e94928c679aa012d892d409e2cf9fa89476ab74a2063edf56cff10db21c0469`.
+
+The local test intercepted the first home-block write after **9 writes**
+and **2 flushes**. The on-disk cursor was **1** at sequence **8**.
+The actual replay plan contained all five staged destinations with
+the expected bytes. Outside journal blocks **1033–1040**, only the
+RECOVER flag and its checksum changed. The same-run unpublished
+control kept cursor **0** and the completed control advanced to
+sequence **9**. The input digest and public write refusals held.
+
+The focused workflow now compares both Linux recovery reports
+for the published transaction with the completed Linux and driver
+write. It retains both cut images, the recovered images, digests,
+checker reports and VM shutdown status. Its exact-source result is
+pending at push. The local test, formatting, example Clippy, workflow
+shell syntax, provenance and whitespace checks passed. The evidence
+directory is `casefold-evidence/checked-recovery-admission/strict-casefold-published-content/`.
+
+The [previous full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49073608927)
+passed the native job. The whole guest suite passed, but its output
+wrapper rejected **4,211 lines** and **260,009 bytes** against limits
+of **4,210** and **260,000**. The full aggregate failed.
 
 ### The content log flush precedes publication
 
