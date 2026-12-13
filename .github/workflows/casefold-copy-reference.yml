@@ -10,6 +10,10 @@ on:
       - tests/casefold_behavior_guest.py
       - tests/support/casefold_fixture_format.rs
       - tests/support/casefold_content_guest.py
+      - tests/support/strict_casefold_content_plan.rs
+      - src/fs.rs
+      - src/jbd2.rs
+      - src/journal_writer.rs
       - test-disks/casefold-oracle-profile.json
   workflow_dispatch:
     inputs:
@@ -53,17 +57,32 @@ jobs:
           git rev-parse HEAD > "$evidence/source-commit.txt"
           cp test-disks/casefold-oracle-profile.json "$evidence/oracle-profile.json"
 
-      - name: Generate and check the Linux content reference
+      - name: Compare the journaled driver write with the Linux content reference
         id: content
         if: inputs.replay_unpublished != true
         run: |
           set -euo pipefail
           cargo build --locked --example casefold_copy_reference
-          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" --content-reference \
-            2>&1 | tee tmp/strict-casefold-copy/session.log
+          target=src/fs/guarded_chmod/tests/create_calls.rs
+          cp "$target" tmp/strict-casefold-copy-create-calls.rs
+          trap 'mv tmp/strict-casefold-copy-create-calls.rs "$target"' EXIT
+          printf '\n%s\n' 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/strict_casefold_content_plan.rs"));' >> "$target"
+          export FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT="$PWD/tmp/strict-casefold-copy"
+          export FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/empty.img"
+          ../fs-linux-test-harness/scripts/vm.sh session bash -euo pipefail -c '
+            target/debug/examples/casefold_copy_reference --content-reference
+            (cd tmp/strict-casefold-copy && sha256sum -c images.sha256)
+            chmod a-w "$FS_EXT4_STRICT_CASEFOLD_POST_CREATE"
+            cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_content_plan_and_optional_checkpoint -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/driver-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/driver-plan.log
+            target/debug/examples/casefold_copy_reference --journaled-content
+          ' 2>&1 | tee tmp/strict-casefold-copy/session.log
           cd tmp/strict-casefold-copy
           sha256sum -c images.sha256
+          sha256sum -c driver-content.sha256
           grep -Fxq 'Linux content reference passed: alias-first readback, one allocated block and two clean images' session.log
+          grep -Fxq 'Driver content matches the cold Linux reference' session.log
 
       - name: Verify the archived strict fixture
         if: inputs.replay_unpublished == true

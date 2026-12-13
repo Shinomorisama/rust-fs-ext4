@@ -1,19 +1,22 @@
 // Included in a scratch checkout for the verified Linux post-create image.
 #[test]
-fn strict_casefold_content_plan_is_read_only() {
+fn strict_casefold_content_plan_and_optional_checkpoint() {
     use crate::extent::{Extent, ExtentHeader};
 
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
-        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the verified recovered.img");
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the verified empty-file image");
     let original = std::fs::read(fixture).unwrap();
-    let dev = Arc::new(Device {
-        bytes: Mutex::new(original.clone()),
-        calls: std::array::from_fn(|_| AtomicUsize::new(0)),
-        fail_write: AtomicUsize::new(0),
-        fail_flush: AtomicUsize::new(0),
-        panic_flush: AtomicUsize::new(0),
-        writable: AtomicBool::new(false),
-    });
+    let device = |writable| {
+        Arc::new(Device {
+            bytes: Mutex::new(original.clone()),
+            calls: std::array::from_fn(|_| AtomicUsize::new(0)),
+            fail_write: AtomicUsize::new(0),
+            fail_flush: AtomicUsize::new(0),
+            panic_flush: AtomicUsize::new(0),
+            writable: AtomicBool::new(writable),
+        })
+    };
+    let dev = device(false);
     let fs = Filesystem::mount_lazy(dev.clone()).unwrap();
     assert!(fs.sb.is_clean() && fs.csum.enabled);
     assert_eq!((fs.sb.block_size(), fs.sb.desc_size), (4096, 64));
@@ -26,7 +29,7 @@ fn strict_casefold_content_plan_is_read_only() {
     let original_entry = fs.lookup_entry_at(parent, b"Copy-Probe.bin").unwrap();
     let alias = fs.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
     let ino = alias.inode;
-    assert_eq!((original_entry.inode, ino), (1021, 1021));
+    assert_eq!(original_entry.inode, ino);
     assert_eq!(alias.name, b"Copy-Probe.bin");
 
     let (inode, raw) = fs.read_inode_verified(ino).unwrap();
@@ -99,8 +102,6 @@ fn strict_casefold_content_plan_is_read_only() {
         buf.dirty[&inode_block][inode_end..],
         live_block[inode_end..]
     );
-    drop(buf);
-
     // Check the feature gate on a device that advertises write support.
     dev.writable.store(true, Ordering::SeqCst);
     let casefold_refusal = |err| matches!(err, Error::UnsupportedIncompat(bits) if bits == features::Incompat::CASEFOLD.bits());
@@ -119,8 +120,96 @@ fn strict_casefold_content_plan_is_read_only() {
         (live.inode, live.name.as_slice()),
         (ino, b"Copy-Probe.bin".as_slice())
     );
-    drop(fs);
     assert_eq!(dev.counts()[1..3], [0, 0]);
     assert!(dev.bytes() == original);
     println!("inode={ino} bytes={size} sectors=8 physical={physical} staged_blocks={expected:?} writes=0 flushes=0");
+
+    if let Some(output) = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT") {
+        checkpoint_strict_content(
+            &fs,
+            &original,
+            buf,
+            device(true),
+            std::path::Path::new(&output),
+        );
+    }
+    drop(fs);
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == original);
+}
+
+fn checkpoint_strict_content(
+    fs: &Filesystem,
+    original: &[u8],
+    buf: BlockBuffer,
+    target: Arc<Device>,
+    output: &std::path::Path,
+) {
+    use crate::jbd2::{journal_block_to_physical, read_checked_recovery_superblock};
+    use crate::journal_writer::JournalWriter;
+    use std::io::Write;
+
+    let before = read_checked_recovery_superblock(fs).unwrap().unwrap();
+    assert!(before.is_clean() && before.uses_csum_v3() && before.uses_64bit());
+    let journal_inode = fs.read_inode_verified(fs.sb.journal_inode).unwrap().0;
+    let mut writer = JournalWriter::open(fs).unwrap().unwrap();
+    let mut transaction = writer.begin();
+    let mut staged = original.to_vec();
+    for (block, bytes) in buf.dirty {
+        let offset = block as usize * 4096;
+        staged[offset..offset + 4096].copy_from_slice(&bytes);
+        transaction.add_write(block, bytes).unwrap();
+    }
+    let logged = transaction.commit_for(&before).unwrap().len();
+    assert_eq!(logged, 7);
+    let journal_blocks: Vec<_> = (0..=logged as u64)
+        .map(|logical| {
+            journal_block_to_physical(fs, &journal_inode, logical)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    assert!(transaction
+        .writes
+        .iter()
+        .all(|write| !journal_blocks.contains(&write.fs_block)));
+    writer.commit(target.as_ref(), &transaction).unwrap();
+    assert!(writer.is_healthy());
+    let [_, writes, flushes, _] = target.counts();
+    assert_eq!((writes, flushes), (16, 4));
+
+    target.writable.store(false, Ordering::SeqCst);
+    let checked = Filesystem::mount_lazy(target.clone()).unwrap();
+    assert!(checked.sb.is_clean() && fs.csum.verify_superblock(&checked.sb.raw));
+    assert_eq!(
+        checked.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    let after = read_checked_recovery_superblock(&checked).unwrap().unwrap();
+    assert_eq!(after.sequence, before.sequence.wrapping_add(1));
+    assert!(after.is_clean() && after.uses_csum_v3() && after.uses_64bit());
+    let journaled = target.bytes();
+    let differences: Vec<_> = journaled
+        .chunks_exact(4096)
+        .zip(staged.chunks_exact(4096))
+        .enumerate()
+        .filter_map(|(i, (on_disk, planned))| (on_disk != planned).then_some(i as u64))
+        .collect();
+    assert!(differences.contains(&journal_blocks[0]));
+    assert!(differences
+        .iter()
+        .all(|block| journal_blocks.contains(block)));
+
+    for (name, image) in [
+        ("driver-staged.img", staged),
+        ("driver-content.img", journaled),
+    ] {
+        let mut file = std::fs::File::create_new(output.join(name)).unwrap();
+        file.write_all(&image).unwrap();
+        file.sync_all().unwrap();
+    }
+    println!(
+        "Driver content checkpoint: {writes} writes, {flushes} flushes, sequence {} -> {}, cursor {}, journal differences {differences:?}",
+        before.sequence, after.sequence, after.start
+    );
 }

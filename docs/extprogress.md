@@ -12,24 +12,22 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · Stages 4 and 6 · one journaled content write.**
-First recover the [strict copy workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw)
-result for the exact source of the
-[fresh Linux reference](#the-strict-linux-content-reference-generates-its-own-fixture).
-If the reference has a failed or missing result, resolve that blocker
-as the batch. After the reference passes, use its verified `empty.img`
-and retain `content.img` as the Linux comparison.
+**Next `do next` · Stage 6 · interrupt before publishing the content write.**
+First recover the exact-source [strict copy workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw)
+result for the [successful driver checkpoint](#one-strict-content-block-checkpoints-through-the-private-journal).
+If that comparison is blocked or failed, resolve it as the batch.
+Once it passes, use the same empty-file input and private content plan.
 
-Adapt the [private content diagnostic](../tests/support/strict_casefold_content_plan.rs)
-to the measured inode and allocation baselines of the new input. On
-a disposable copy, journal the same 4,096-byte plan at offset zero
-through one checksum-v3 transaction. Keep the input and public write
-refusal intact. Compare the successful home blocks with the plan.
-Require a clean journal, judged `e2fsck -fn`, cold alias-first readback,
-the exact payload and same-file identity, and matching allocation
-deltas. Compare Linux and driver block choices by their allocation
-and mapping consistency. Pause after this successful transaction and
-its evidence. The content interruption cases are a later batch.
+On a disposable device, stop after the log payload flush and before
+publishing the pending journal cursor. Verify the durable payload is
+present, the actual cursor has no replay work and the home blocks still
+match the empty image except for the recovery flag and its checksum.
+Recover with the pinned Linux VM and then check a separate cold mount.
+Both spellings must still resolve to the empty inode with zero sectors,
+one link and the original spelling. Require unchanged inode and block
+allocation, a clean journal and all five non-repairing checker passes.
+Pause after this one interruption. The published content transaction
+is the following interruption case.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -49,13 +47,13 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 
 | Stage | Purpose | Current evidence and remaining work |
 |---|---|---|
-| 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md) and the strict empty create are verified. The matching content write needs its own Linux reference. |
+| 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create and the first 4 KiB content write are verified. |
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** A strict linear create and the first 4 KiB content plan passed privately. Linux content comparison, live ownership, serialization and the remaining namespace operations need qualification. |
+| 4 | Create and change files and directories | **Active.** The first 4 KiB plan checkpointed locally on the strict linear fixture. Independent readback has its own focused run. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | Linux verified a completed empty create and both sides of journal publication. Content, later failures, checked release and admission remain open. |
+| 6 | Recover interruptions and admit writes safely | Linux verified a completed empty create and both sides of journal publication. The first content transaction checkpoints locally. Content interruption, later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | Ordinary image passed WinFsp → cold Linux. Strict casefold passed refusal and read-only checks. Writable casefold, installed adapter, partition and hardware remain open. |
 
 ## Route to a working card
@@ -183,6 +181,40 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### One strict content block checkpoints through the private journal
+
+The private diagnostic staged the 4,096-byte write using the exact
+Linux-created empty image from [archive 16645374959](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49044072638/artifacts/16645374959).
+Its SHA-256 is
+`0a077c09e560c830f63e61115f2ee5b0abd4052ff86707e5c4b6d5d4d15f1c4f`.
+The archive and both inputs verify against the
+[Linux reference run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49044072638)
+at `572277a`. Linux allocated block **4278**, with one block debited and
+identical cold inode, spelling, size and payload observations expected
+from the driver.
+
+The driver plan uses block **2074** and stages home blocks **0, 1, 2, 67
+and 2074**. It preserves the input bytes with zero writes and flushes
+and retains the path and inode write refusals. The disposable target
+observed **16 writes** and **4 flushes**. Sequence **8 → 9**, cursor **0**
+and the cleared RECOVER flag verify with both superblock checksums.
+All home bytes match the plan. Only journal blocks **1033–1040** differ
+from the staged image. The exact scratch test passed.
+
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+now builds its own Linux reference and checks the driver copy from that
+same empty image in one harness session. It records all four images,
+digests and checker reports, and requires identical cold reports for
+the completed content and verified VM shutdown. The exact-source
+workflow result is pending at push. Local formatting, example Clippy,
+workflow shell, provenance and whitespace checks passed.
+
+The earlier [`5222fb7` full run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49043670155)
+exceeded the native output limit by one line and the guest limit by 48
+bytes after both underlying whole suites passed. These wrapper failures
+are separate from the focused Linux result. The configured budgets
+remain in effect.
+
 ### The strict Linux content reference generates its own fixture
 
 The [casefold copy workflow](../.github/workflows/casefold-copy-reference.yml)
@@ -245,7 +277,7 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/strict_casefold_con
 ```
 
 ```sh
-cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_content_plan_is_read_only -- --exact --nocapture
+cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_content_plan_and_optional_checkpoint -- --exact --nocapture
 ```
 
 Local evidence is under

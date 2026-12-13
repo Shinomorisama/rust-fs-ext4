@@ -128,16 +128,18 @@ fn check_reference_image(image: &str, dir: &Path, phase: &str) -> (u64, u32, u32
 }
 
 #[cfg(unix)]
+fn content_guest(phase: &str) -> String {
+    format!(
+        "python3 - {phase} <<'CASEFOLD_PY'\n{}\nCASEFOLD_PY\n",
+        include_str!("../tests/support/casefold_content_guest.py")
+    )
+}
+
+#[cfg(unix)]
 fn content_reference(dir: &Path) {
     let base = dir.join("fixture.img");
     let empty = dir.join("empty.img");
     let content = dir.join("content.img");
-    let guest = |phase| {
-        format!(
-            "python3 - {phase} <<'CASEFOLD_PY'\n{}\nCASEFOLD_PY\n",
-            include_str!("../tests/support/casefold_content_guest.py")
-        )
-    };
     let base = base.to_str().unwrap();
     let empty = empty.to_str().unwrap();
     let content = content.to_str().unwrap();
@@ -151,24 +153,28 @@ fn content_reference(dir: &Path) {
     save(
         dir,
         "create-empty",
-        guest_kernel_write(empty, &guest("create")),
+        guest_kernel_write(empty, &content_guest("create")),
     );
 
     let initial = fs::read(empty).unwrap();
-    save(dir, "empty", guest_kernel_read(empty, &guest("empty")));
+    save(
+        dir,
+        "empty",
+        guest_kernel_read(empty, &content_guest("empty")),
+    );
     let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(empty, dir, "empty");
     fs::copy(empty, content).unwrap();
     save(
         dir,
         "write-content",
-        guest_kernel_write(content, &guest("write")),
+        guest_kernel_write(content, &content_guest("write")),
     );
 
     let written = fs::read(content).unwrap();
     save(
         dir,
         "content",
-        guest_kernel_read(content, &guest("content")),
+        guest_kernel_read(content, &content_guest("content")),
     );
     assert_eq!(
         check_reference_image(content, dir, "content"),
@@ -189,14 +195,49 @@ fn content_reference(dir: &Path) {
 }
 
 #[cfg(unix)]
+fn compare_driver_content(dir: &Path) {
+    let image = dir.join("driver-content.img");
+    let image = image.to_str().unwrap();
+    let finished = fs::read(image).unwrap();
+    save(
+        dir,
+        "driver-content",
+        guest_kernel_read(image, &content_guest("content")),
+    );
+    let reference = fs::read(dir.join("content.img")).unwrap();
+    let sb = Superblock::parse(reference[1024..2048].to_vec()).unwrap();
+    let (blocks, inodes, group_blocks, group_inodes) =
+        check_reference_image(image, dir, "driver-content");
+    assert_eq!(
+        (blocks, inodes),
+        (sb.free_blocks_count, sb.free_inodes_count)
+    );
+    assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
+    assert_eq!(
+        fs::read(dir.join("driver-content.json")).unwrap(),
+        fs::read(dir.join("content.json")).unwrap()
+    );
+    assert!(fs::read(image).unwrap() == finished);
+    let staged = fs::read(dir.join("driver-staged.img")).unwrap();
+    fs::write(
+        dir.join("driver-content.sha256"),
+        format!(
+            "{}  driver-staged.img\n{}  driver-content.img\n",
+            sha256_hex(&staged),
+            sha256_hex(&finished)
+        ),
+    )
+    .unwrap();
+    println!("Driver content matches the cold Linux reference");
+}
+
+#[cfg(unix)]
 fn main() {
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let mode = std::env::args().nth(1);
-    if mode.as_deref() == Some("--content-reference") {
-        content_reference(&dir);
-        return;
-    }
     let (kind, phase) = match mode.as_deref() {
+        Some("--content-reference") => return content_reference(&dir),
+        Some("--journaled-content") => return compare_driver_content(&dir),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),
