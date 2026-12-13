@@ -12,22 +12,21 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · Stage 6 · interrupt before publishing the content write.**
+**Next `do next` · Stage 6 · interrupt after publishing the content write.**
 First recover the exact-source [strict copy workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw)
-result for the [successful driver checkpoint](#one-strict-content-block-checkpoints-through-the-private-journal).
+result for the [unpublished content interruption](#the-content-log-flush-precedes-publication).
 If that comparison is blocked or failed, resolve it as the batch.
 Once it passes, use the same empty-file input and private content plan.
 
-On a disposable device, stop after the log payload flush and before
-publishing the pending journal cursor. Verify the durable payload is
-present, the actual cursor has no replay work and the home blocks still
-match the empty image except for the recovery flag and its checksum.
-Recover with the pinned Linux VM and then check a separate cold mount.
-Both spellings must still resolve to the empty inode with zero sectors,
-one link and the original spelling. Require unchanged inode and block
-allocation, a clean journal and all five non-repairing checker passes.
-Pause after this one interruption. The published content transaction
-is the following interruption case.
+On a disposable device, stop after the pending cursor is flushed and
+before forwarding the first home-block write. The on-disk cursor
+must expose exactly the staged writes for replay. The home blocks
+must still match the empty image except for RECOVER and its checksum.
+Recover with the pinned Linux VM and check a separate cold mount.
+Require the full 4,096-byte payload, one data block, unchanged inode
+count and the same alias identity and stored spelling. Compare with
+the completed Linux and driver copies. Check journal cleanup and all
+five non-repairing checker passes. Pause after this one interruption.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -51,9 +50,9 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** The first 4 KiB plan checkpointed locally on the strict linear fixture. Independent readback has its own focused run. Live ownership, serialization and other namespace operations need qualification. |
+| 4 | Create and change files and directories | The first 4 KiB plan checkpointed privately, and Linux verified its bytes and name. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | Linux verified a completed empty create and both sides of journal publication. The first content transaction checkpoints locally. Content interruption, later failures, checked release and admission remain open. |
+| 6 | Recover interruptions and admit writes safely | **Active.** Linux verified both sides of empty-create journal publication and a completed content write. The unpublished content interruption has its own focused run. Published content, later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | Ordinary image passed WinFsp → cold Linux. Strict casefold passed refusal and read-only checks. Writable casefold, installed adapter, partition and hardware remain open. |
 
 ## Route to a working card
@@ -180,6 +179,38 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### The content log flush precedes publication
+
+The completed driver checkpoint passed cold Linux comparison in
+[run 49052794619](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49052794619)
+at `3d4888b`. Its [verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49052794619/artifacts/16650425867)
+supplied the local empty image with SHA-256
+`5a97fd6b40ddbb4080654a98ed89e8c614c383dd3615300b636b5ef57b15f57e`.
+
+The local cut used the same stage plan for the successful transaction
+and the interrupted device. The boundary intercepted the journal
+cursor write after **8 writes** and **1 flush**. The actual cursor was
+**0** at sequence **8**. The driver found no replay work through that
+cursor. A separate in-memory inspection matched all five payloads
+in the durable transaction. Relative to the empty image, outside
+journal blocks **1034–1040** only the RECOVER flag and its checksum
+changed. The source digest held.
+
+The [focused job](../.github/workflows/casefold-copy-reference.yml)
+checks the interrupted image using the same fresh input as its
+successful driver and Linux controls. It requires both the Linux
+recovery mount and the subsequent cold read to match the empty-file
+report byte for byte. It retains the dirty and recovered images,
+hashes, judged checker report and VM shutdown status. The focused
+result is pending at push. The exact local test, workflow shell
+syntax, formatting, example Clippy, provenance and whitespace passed.
+Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-casefold-unpublished-content/`.
+
+Both whole test suites passed on the [previous full run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49052794627).
+The native wrapper exceeded its budget by two lines and the guest
+wrapper exceeded its budget by 180 bytes. The full aggregate failed.
 
 ### One strict content block checkpoints through the private journal
 

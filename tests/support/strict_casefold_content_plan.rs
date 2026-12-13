@@ -6,17 +6,7 @@ fn strict_casefold_content_plan_and_optional_checkpoint() {
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
         .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the verified empty-file image");
     let original = std::fs::read(fixture).unwrap();
-    let device = |writable| {
-        Arc::new(Device {
-            bytes: Mutex::new(original.clone()),
-            calls: std::array::from_fn(|_| AtomicUsize::new(0)),
-            fail_write: AtomicUsize::new(0),
-            fail_flush: AtomicUsize::new(0),
-            panic_flush: AtomicUsize::new(0),
-            writable: AtomicBool::new(writable),
-        })
-    };
-    let dev = device(false);
+    let dev = strict_content_device(&original, false);
     let fs = Filesystem::mount_lazy(dev.clone()).unwrap();
     assert!(fs.sb.is_clean() && fs.csum.enabled);
     assert_eq!((fs.sb.block_size(), fs.sb.desc_size), (4096, 64));
@@ -125,24 +115,28 @@ fn strict_casefold_content_plan_and_optional_checkpoint() {
     println!("inode={ino} bytes={size} sectors=8 physical={physical} staged_blocks={expected:?} writes=0 flushes=0");
 
     if let Some(output) = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT") {
-        checkpoint_strict_content(
-            &fs,
-            &original,
-            buf,
-            device(true),
-            std::path::Path::new(&output),
-        );
+        checkpoint_strict_content(&fs, &original, buf, std::path::Path::new(&output));
     }
     drop(fs);
     assert_eq!(dev.counts()[1..3], [0, 0]);
     assert!(dev.bytes() == original);
 }
 
+fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {
+    Arc::new(Device {
+        bytes: Mutex::new(original.to_vec()),
+        calls: std::array::from_fn(|_| AtomicUsize::new(0)),
+        fail_write: AtomicUsize::new(0),
+        fail_flush: AtomicUsize::new(0),
+        panic_flush: AtomicUsize::new(0),
+        writable: AtomicBool::new(writable),
+    })
+}
+
 fn checkpoint_strict_content(
     fs: &Filesystem,
     original: &[u8],
     buf: BlockBuffer,
-    target: Arc<Device>,
     output: &std::path::Path,
 ) {
     use crate::jbd2::{journal_block_to_physical, read_checked_recovery_superblock};
@@ -173,6 +167,7 @@ fn checkpoint_strict_content(
         .writes
         .iter()
         .all(|write| !journal_blocks.contains(&write.fs_block)));
+    let target = strict_content_device(original, true);
     writer.commit(target.as_ref(), &transaction).unwrap();
     assert!(writer.is_healthy());
     let [_, writes, flushes, _] = target.counts();
@@ -200,9 +195,11 @@ fn checkpoint_strict_content(
         .iter()
         .all(|block| journal_blocks.contains(block)));
 
+    let unpublished = stop_before_content_publication(fs, original, &transaction, &journal_blocks);
     for (name, image) in [
         ("driver-staged.img", staged),
         ("driver-content.img", journaled),
+        ("driver-unpublished.img", unpublished),
     ] {
         let mut file = std::fs::File::create_new(output.join(name)).unwrap();
         file.write_all(&image).unwrap();
@@ -212,4 +209,119 @@ fn checkpoint_strict_content(
         "Driver content checkpoint: {writes} writes, {flushes} flushes, sequence {} -> {}, cursor {}, journal differences {differences:?}",
         before.sequence, after.sequence, after.start
     );
+}
+
+fn stop_before_content_publication(
+    fs: &Filesystem,
+    original: &[u8],
+    transaction: &crate::transaction::Transaction,
+    journal_blocks: &[u64],
+) -> Vec<u8> {
+    use crate::jbd2::{journal_block_to_physical, read_checked_recovery_superblock};
+    use crate::journal_writer::JournalWriter;
+
+    const STOP: &str = "stop before publishing the content journal cursor";
+
+    struct StopBeforeCursor<'a> {
+        target: &'a Device,
+        cursor_offset: u64,
+    }
+
+    impl BlockDevice for StopBeforeCursor<'_> {
+        fn read_at(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+            self.target.read_at(offset, bytes)
+        }
+
+        fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+            if self.target.counts()[2] == 1 {
+                assert_eq!((offset, bytes.len()), (self.cursor_offset, 4096));
+                return Err(std::io::Error::other(STOP).into());
+            }
+            self.target.write_at(offset, bytes)
+        }
+
+        fn flush(&self) -> Result<()> {
+            self.target.flush()
+        }
+
+        fn size_bytes(&self) -> u64 {
+            self.target.size_bytes()
+        }
+
+        fn is_writable(&self) -> bool {
+            true
+        }
+    }
+
+    let target = strict_content_device(original, true);
+    let boundary = StopBeforeCursor {
+        target: target.as_ref(),
+        cursor_offset: journal_blocks[0] * 4096,
+    };
+    let mut writer = JournalWriter::open(fs).unwrap().unwrap();
+    let error = writer.commit(&boundary, transaction).unwrap_err();
+    assert!(matches!(error, Error::Io(err) if err.to_string() == STOP));
+    assert!(!writer.is_healthy());
+    let [_, writes, flushes, _] = target.counts();
+    assert_eq!((writes, flushes), (journal_blocks.len(), 1));
+
+    target.writable.store(false, Ordering::SeqCst);
+    let reopened = Filesystem::mount_lazy(target.clone()).unwrap();
+    assert_ne!(
+        reopened.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    assert!(reopened.csum.verify_superblock(&reopened.sb.raw));
+    let cursor = read_checked_recovery_superblock(&reopened)
+        .unwrap()
+        .unwrap();
+    assert_eq!((cursor.start, cursor.sequence), (0, transaction.sequence));
+    assert!(cursor.uses_csum_v3() && cursor.uses_64bit());
+    let actual = crate::journal::walk(&reopened, &cursor).unwrap();
+    assert!(
+        actual.writes.is_empty() && actual.revokes.is_empty() && actual.next_sequence.is_none()
+    );
+
+    // Inspect the durable log using a cursor that is never written to the device.
+    let mut inspection = cursor.clone();
+    inspection.start = 1;
+    let logged = crate::journal::walk(&reopened, &inspection).unwrap();
+    assert_eq!(logged.last_commit, transaction.sequence);
+    assert!(logged.revokes.is_empty());
+    let inode = reopened
+        .read_inode_verified(reopened.sb.journal_inode)
+        .unwrap()
+        .0;
+    assert_eq!(logged.writes.len(), transaction.writes.len());
+    for (tag, planned) in logged.writes.iter().zip(&transaction.writes) {
+        assert_eq!(tag.fs_block, planned.fs_block);
+        let physical = journal_block_to_physical(&reopened, &inode, tag.journal_block)
+            .unwrap()
+            .unwrap();
+        let mut bytes = reopened.read_block(physical).unwrap();
+        if tag.flags & crate::journal::TAG_ESCAPED != 0 {
+            bytes[..4].copy_from_slice(&crate::jbd2::JBD2_MAGIC_NUMBER.to_be_bytes());
+        }
+        let mut expected = planned.bytes.clone();
+        if tag.fs_block == 0 {
+            crate::journal_apply::set_needs_recovery_in(&mut expected[1024..2048], true);
+        }
+        assert_eq!(bytes, expected, "journaled block {}", tag.fs_block);
+    }
+
+    let interrupted = target.bytes();
+    let mut marked = original.to_vec();
+    crate::journal_apply::set_needs_recovery_in(&mut marked[1024..2048], true);
+    let changes: Vec<_> = interrupted
+        .chunks_exact(4096)
+        .zip(marked.chunks_exact(4096))
+        .enumerate()
+        .filter_map(|(i, (actual, expected))| (actual != expected).then_some(i as u64))
+        .collect();
+    assert_eq!(changes, journal_blocks[1..]);
+    println!(
+        "Unpublished content: {writes} writes, {flushes} flush, sequence {}, cursor {}, durable log blocks {changes:?}",
+        cursor.sequence, cursor.start
+    );
+    interrupted
 }

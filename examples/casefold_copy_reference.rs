@@ -232,12 +232,57 @@ fn compare_driver_content(dir: &Path) {
 }
 
 #[cfg(unix)]
+fn recover_unpublished_content(dir: &Path) {
+    let interrupted = dir.join("driver-unpublished.img");
+    let recovered = dir.join("recovered-empty.img");
+    let recovered = recovered.to_str().unwrap();
+    let before = fs::read(&interrupted).unwrap();
+    let dirty = Superblock::parse(before[1024..2048].to_vec()).unwrap();
+    assert_ne!(
+        dirty.feature_incompat & fs_ext4::features::Incompat::RECOVER.bits(),
+        0
+    );
+    fs::write(recovered, &before).unwrap();
+
+    let guest = content_guest("empty");
+    save(dir, "replay-empty", guest_kernel_write(recovered, &guest));
+    let finished = fs::read(recovered).unwrap();
+    save(dir, "cold-empty", guest_kernel_read(recovered, &guest));
+    let expected = fs::read(dir.join("empty.json")).unwrap();
+    for name in ["replay-empty.json", "cold-empty.json"] {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), expected, "{name}");
+    }
+    let empty = fs::read(dir.join("empty.img")).unwrap();
+    let reference = Superblock::parse(empty[1024..2048].to_vec()).unwrap();
+    let (blocks, inodes, group_blocks, group_inodes) =
+        check_reference_image(recovered, dir, "recovered-empty");
+    assert_eq!(
+        (blocks, inodes),
+        (reference.free_blocks_count, reference.free_inodes_count)
+    );
+    assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
+    assert!(fs::read(recovered).unwrap() == finished);
+    assert!(fs::read(&interrupted).unwrap() == before);
+    fs::write(
+        dir.join("unpublished-content.sha256"),
+        format!(
+            "{}  driver-unpublished.img\n{}  recovered-empty.img\n",
+            sha256_hex(&before),
+            sha256_hex(&finished)
+        ),
+    )
+    .unwrap();
+    println!("Linux keeps the file empty after an unpublished content transaction");
+}
+
+#[cfg(unix)]
 fn main() {
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let mode = std::env::args().nth(1);
     let (kind, phase) = match mode.as_deref() {
         Some("--content-reference") => return content_reference(&dir),
         Some("--journaled-content") => return compare_driver_content(&dir),
+        Some("--recover-unpublished-content") => return recover_unpublished_content(&dir),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),
