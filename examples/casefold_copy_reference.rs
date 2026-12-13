@@ -1,11 +1,14 @@
-//! Measure one exclusive create on the saved strict casefold image in Linux.
+//! Measure strict casefold creation and content writes in the Linux harness.
 
 #[cfg(unix)]
-use fs_ext4::superblock::Superblock;
+#[path = "../tests/support/casefold_fixture_format.rs"]
+mod casefold_fixture_format;
+#[cfg(unix)]
+use fs_ext4::{block_io::FileDevice, jbd2, superblock::Superblock, Filesystem};
 #[cfg(unix)]
 use fs_ext4_test_support::{guest_kernel_read, guest_kernel_write, oracle, sha256_hex};
 #[cfg(unix)]
-use std::{fs, path::Path, process::Output};
+use std::{fs, path::Path, process::Output, sync::Arc};
 
 #[cfg(unix)]
 const GUEST: &str = r#"
@@ -91,8 +94,109 @@ fn save(dir: &Path, name: &str, output: Output) {
 }
 
 #[cfg(unix)]
+fn check_reference_image(image: &str, dir: &Path, phase: &str) -> (u64, u32, u32, u32) {
+    let report = oracle("e2fsck").args(["-fn", image]).judged();
+    fs::write(dir.join(format!("{phase}.e2fsck.txt")), report.report()).unwrap();
+    report.clean(phase);
+
+    let fs = Filesystem::mount_lazy(Arc::new(FileDevice::open(image).unwrap())).unwrap();
+    let sb = &fs.sb;
+    assert_eq!(
+        (sb.block_size(), sb.inode_size, sb.desc_size),
+        (4096, 256, 64)
+    );
+    assert_eq!(
+        (sb.feature_compat, sb.feature_incompat, sb.feature_ro_compat),
+        (0x24, 0x200c2, 0x40b)
+    );
+    assert_eq!(
+        (sb.encoding_id().unwrap(), sb.encoding_flags().unwrap()),
+        (1, 1)
+    );
+    assert!(sb.is_clean() && fs.csum.verify_superblock(&sb.raw));
+    let journal = jbd2::read_superblock(&fs).unwrap().unwrap();
+    assert!(journal.is_clean() && journal.uses_64bit() && journal.uses_csum_v3());
+    let [group] = fs.groups.as_slice() else {
+        panic!("expected one group");
+    };
+    (
+        sb.free_blocks_count,
+        sb.free_inodes_count,
+        group.free_blocks_count,
+        group.free_inodes_count,
+    )
+}
+
+#[cfg(unix)]
+fn content_reference(dir: &Path) {
+    let base = dir.join("fixture.img");
+    let empty = dir.join("empty.img");
+    let content = dir.join("content.img");
+    let guest = |phase| {
+        format!(
+            "python3 - {phase} <<'CASEFOLD_PY'\n{}\nCASEFOLD_PY\n",
+            include_str!("../tests/support/casefold_content_guest.py")
+        )
+    };
+    let base = base.to_str().unwrap();
+    let empty = empty.to_str().unwrap();
+    let content = content.to_str().unwrap();
+    casefold_fixture_format::format_casefold_fixture(base, 4096, true);
+    let populate = format!(
+        "python3 - populate <<'CASEFOLD_PY'\n{}\nCASEFOLD_PY\n",
+        include_str!("../tests/casefold_fixture_guest.py")
+    );
+    save(dir, "populate", guest_kernel_write(base, &populate));
+    fs::rename(base, empty).unwrap();
+    save(
+        dir,
+        "create-empty",
+        guest_kernel_write(empty, &guest("create")),
+    );
+
+    let initial = fs::read(empty).unwrap();
+    save(dir, "empty", guest_kernel_read(empty, &guest("empty")));
+    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(empty, dir, "empty");
+    fs::copy(empty, content).unwrap();
+    save(
+        dir,
+        "write-content",
+        guest_kernel_write(content, &guest("write")),
+    );
+
+    let written = fs::read(content).unwrap();
+    save(
+        dir,
+        "content",
+        guest_kernel_read(content, &guest("content")),
+    );
+    assert_eq!(
+        check_reference_image(content, dir, "content"),
+        (blocks - 1, inodes, group_blocks - 1, group_inodes)
+    );
+    assert!(fs::read(empty).unwrap() == initial);
+    assert!(fs::read(content).unwrap() == written);
+    fs::write(
+        dir.join("images.sha256"),
+        format!(
+            "{}  empty.img\n{}  content.img\n",
+            sha256_hex(&initial),
+            sha256_hex(&written)
+        ),
+    )
+    .unwrap();
+    println!("Linux content reference passed: alias-first readback, one allocated block and two clean images");
+}
+
+#[cfg(unix)]
 fn main() {
-    let (kind, phase) = match std::env::args().nth(1).as_deref() {
+    let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
+    let mode = std::env::args().nth(1);
+    if mode.as_deref() == Some("--content-reference") {
+        content_reference(&dir);
+        return;
+    }
+    let (kind, phase) = match mode.as_deref() {
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),
@@ -100,7 +204,6 @@ fn main() {
         Some("--recover-unpublished") => ("recovered", "absent"),
         Some(other) => panic!("unknown casefold copy reference argument: {other}"),
     };
-    let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let original = dir.join("input.img");
     let input = fs::read(&original).unwrap();
     let image = dir.join(format!("{kind}.img"));

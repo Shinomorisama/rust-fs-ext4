@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/casefold-stage0.yml
       - tests/casefold_fixture_oracle.rs
+      - tests/support/casefold_fixture_format.rs
       - tests/htree_index_descent_oracle.rs
       - tests/support/htree_descent_diagnostics.rs
       - src/fs.rs

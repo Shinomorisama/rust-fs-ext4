@@ -6,8 +6,11 @@ use fs_ext4::{
     block_io::FileDevice, error::Error, fs::Filesystem, inode::InodeFlags,
     superblock::CasefoldEncoding,
 };
-use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle, temp_path};
+use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, temp_path};
 use std::{fs, os::unix::fs::FileExt, sync::Arc};
+
+#[path = "support/casefold_fixture_format.rs"]
+mod casefold_fixture_format;
 
 fn generate(block_size: u32, strict: bool) {
     let label = format!(
@@ -15,25 +18,7 @@ fn generate(block_size: u32, strict: bool) {
         if strict { "strict" } else { "opaque" }
     );
     let image = temp_path!("{label}.img");
-    fs::File::create(&image)
-        .unwrap()
-        .set_len(64 * 1024 * 1024)
-        .unwrap();
-    let extended = format!(
-        "encoding=utf8-12.1,hash_seed=a1b2c3d4-e5f6-7890-abcd-ef1234567890,lazy_itable_init=0,lazy_journal_init=0{}",
-        if strict { ",encoding_flags=strict" } else { "" }
-    );
-    let out = oracle("mke2fs")
-        .args(["-q", "-F", "-t", "ext4", "-b", &block_size.to_string(), "-I", "256", "-m", "0",
-            "-U", "e4f1c0de-0000-4000-8000-00000000cf00", "-O",
-            "none,has_journal,extent,64bit,dir_index,filetype,sparse_super,large_file,huge_file,metadata_csum,casefold",
-            "-E", &extended, &image])
-        .output();
-    assert!(
-        out.status.success(),
-        "mke2fs: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    casefold_fixture_format::format_casefold_fixture(&image, block_size, strict);
     let script = |phase| {
         format!(
             "python3 - {phase} <<'CASEFOLD_PY'\n{}\nCASEFOLD_PY\n",

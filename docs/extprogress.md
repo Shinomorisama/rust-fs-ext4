@@ -12,23 +12,24 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · Stages 0 and 4 · one Linux reference, then pause.**
-Extend the existing [Linux copy comparison](../examples/casefold_copy_reference.rs)
-to generate a strict 4 KiB fixture in the pinned guest from the
-[Stage 0 recipe](CASEFOLD-STAGE0.md). Create the empty
-`/fold_small/Copy-Probe.bin` with Linux. Save that verified image and
-have Linux write the first 4,096 bytes of the WinFsp payload at offset
-zero on a disposable copy. Record both images and hashes in that run.
+**Next `do next` · Stages 4 and 6 · one journaled content write.**
+First recover the [strict copy workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw)
+result for the exact source of the
+[fresh Linux reference](#the-strict-linux-content-reference-generates-its-own-fixture).
+If the reference has a failed or missing result, resolve that blocker
+as the batch. After the reference passes, use its verified `empty.img`
+and retain `content.img` as the Linux comparison.
 
-On a cold Linux mount, open the alias first and check it and the stored
-spelling resolve to one inode. Compare exact contents, size, sectors,
-free-inode count and one-block free-space debit against the empty image.
-Check both images with the judged non-repairing checker and record VM
-shutdown. Compare semantic results with the
-[private plan](#the-first-strict-casefold-content-block-stages-without-writes).
-The refreshed input may have different inode and block numbers. Stop
-after the Linux reference and its evidence. Driver journal emission is
-the following batch.
+Adapt the [private content diagnostic](../tests/support/strict_casefold_content_plan.rs)
+to the measured inode and allocation baselines of the new input. On
+a disposable copy, journal the same 4,096-byte plan at offset zero
+through one checksum-v3 transaction. Keep the input and public write
+refusal intact. Compare the successful home blocks with the plan.
+Require a clean journal, judged `e2fsck -fn`, cold alias-first readback,
+the exact payload and same-file identity, and matching allocation
+deltas. Compare Linux and driver block choices by their allocation
+and mapping consistency. Pause after this successful transaction and
+its evidence. The content interruption cases are a later batch.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -181,6 +182,29 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### The strict Linux content reference generates its own fixture
+
+The [casefold copy workflow](../.github/workflows/casefold-copy-reference.yml)
+now regenerates the strict fixture from the same format recipe and
+pinned guest population script as Stage 0. The historical unpublished
+empty-create check can still be selected with `replay_unpublished`
+while its pinned input is available.
+
+The default job saves a new Linux-created empty file image and a copy
+written by Linux through the alias. Both use the verified strict 4 KiB,
+64-bit checksum-v3 profile. Separate cold reads open the alias before
+the stored name. The content check compares the full payload, original
+spelling, inode and link identity, eight sectors, unchanged inode count
+and a one-block allocation with the empty image. A judged
+non-repairing checker verifies both images. The job retains both
+images, SHA-256 manifests, cold reports, checker transcripts, exact
+source and guest pin, and VM shutdown status.
+
+The example and Stage 0 fixture test pass Clippy. Formatting, guest
+Python syntax, workflow shell syntax, provenance and whitespace checks
+pass. The exact-source focused VM run is pending at push. Full CI
+and source-matched focused runs are independently tracked.
 
 ### The first strict casefold content block stages without writes
 

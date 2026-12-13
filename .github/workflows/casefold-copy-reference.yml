@@ -6,7 +6,17 @@ on:
     paths:
       - .github/workflows/casefold-copy-reference.yml
       - examples/casefold_copy_reference.rs
-      - tests/support/strict_casefold_copy_plan.rs
+      - tests/casefold_fixture_guest.py
+      - tests/casefold_behavior_guest.py
+      - tests/support/casefold_fixture_format.rs
+      - tests/support/casefold_content_guest.py
+      - test-disks/casefold-oracle-profile.json
+  workflow_dispatch:
+    inputs:
+      replay_unpublished:
+        description: Replay the historical empty-create interruption fixture
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -34,15 +44,34 @@ jobs:
           toolchain: 1.95.0
       - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
 
-      - name: Verify the archived strict fixture
+      - name: Record source and oracle identity
         id: prepare
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           evidence=tmp/strict-casefold-copy
           mkdir -p "$evidence"
           git rev-parse HEAD > "$evidence/source-commit.txt"
+          cp test-disks/casefold-oracle-profile.json "$evidence/oracle-profile.json"
+
+      - name: Generate and check the Linux content reference
+        id: content
+        if: inputs.replay_unpublished != true
+        run: |
+          set -euo pipefail
+          cargo build --locked --example casefold_copy_reference
+          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" --content-reference \
+            2>&1 | tee tmp/strict-casefold-copy/session.log
+          cd tmp/strict-casefold-copy
+          sha256sum -c images.sha256
+          grep -Fxq 'Linux content reference passed: alias-first readback, one allocated block and two clean images' session.log
+
+      - name: Verify the archived strict fixture
+        if: inputs.replay_unpublished == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          evidence=tmp/strict-casefold-copy
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16268024889/zip" > tmp/strict-casefold-copy-reference.zip
           echo '5c3b8e21828a21ec5480110cc3f5eef72466c6260c40f0370179d39f3068b5c9  tmp/strict-casefold-copy-reference.zip' | sha256sum -c -
           unzip -p tmp/strict-casefold-copy-reference.zip input.img > "$evidence/input.img"
@@ -51,6 +80,7 @@ jobs:
           chmod a-w "$evidence/input.img"
 
       - name: Capture the durable payload before publishing the journal cursor
+        if: inputs.replay_unpublished == true
         run: |
           set -euo pipefail
           target=src/fs/guarded_chmod/tests/create_calls.rs
@@ -64,6 +94,7 @@ jobs:
 
       - name: Recover in Linux and verify the file stays absent on a cold mount
         id: measure
+        if: inputs.replay_unpublished == true
         run: |
           set -euo pipefail
           cargo build --locked --example casefold_copy_reference
@@ -73,7 +104,7 @@ jobs:
           sha256sum -c tmp/strict-casefold-copy/input.sha256
 
       - name: Verify VM shutdown
-        if: always() && steps.measure.outcome != 'skipped'
+        if: always() && (steps.content.outcome != 'skipped' || steps.measure.outcome != 'skipped')
         run: |
           set -euo pipefail
           status=0
