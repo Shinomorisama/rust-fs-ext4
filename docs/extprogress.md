@@ -12,19 +12,16 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · Stage 7 · restore the ordinary Windows copy baseline.**
-Check the [full CI runs for this branch](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/ci.yml?query=branch%3Acasefold-rw)
-and record the exact result if available. For the
-[checked WinFsp workflow](../.github/workflows/casefold-winfsp-checked.yml),
-recover the verified adapter patch and ordinary disposable image. Use
-the pinned adapter, expected patch digest and checked image from the
-[last successful Windows run](#winfsp-checked-replay-write-and-release-pass-windows-vm--2026-11-23).
-Keep any adapter changes in a scratch checkout.
-
-Run the existing checked Windows probe for file copy, flush and release
-once the inputs verify. Record one confirmed baseline or the specific
-missing input and its recovery options. The call trace and any casefold
-write changes are separate batches.
+**Next `do next` · Stage 7 · trace one ordinary Windows file copy.**
+Start with the [restored WinFsp baseline](#the-ordinary-windows-copy-baseline-runs-again),
+the exact pinned adapter and the verified ordinary fixture. Add
+test-only callback logging in a scratch adapter checkout. Trace one
+Windows file copy to a fresh destination on the checked mount.
+Record the calls, offsets, lengths, statuses, flush and release.
+Keep the existing exclusive-create probe and require the payload
+hash, successful checked release and drive removal in the traced
+run. Stop after one verified trace or a specific blocker. Use the
+trace to identify the next casefold operation that needs support.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -51,7 +48,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | The first 4 KiB plan checkpointed privately, and Linux verified its bytes and name. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
-| 7 | Deliver Windows and device integration | Ordinary image passed WinFsp → cold Linux. Strict casefold passed refusal and read-only checks. Writable casefold, installed adapter, partition and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary Windows VM copy, flush and release baseline has been reproduced. The earlier ordinary image passed cold Linux readback. Strict casefold passed refusal and read-only checks. Callback tracing, writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -95,9 +92,10 @@ demonstrated blocker and repeat that comparison before adding cases.
   post-create fixture first. Never substitute an unchecked image.
 - **Make Windows repeatable.** The checked workflow expects the corrected
   [adapter patch](#winfsp-build-exposed-missing-windows-imports--2026-11-23)
-  as a dispatch input. Its digest is recorded but the patch was absent from
-  this workspace. Recover the verified input or qualify a new reviewed
-  scratch adapter against the ordinary round trip and casefold refusal.
+  as a dispatch input. The exact patch is available in the
+  [restored baseline evidence](#the-ordinary-windows-copy-baseline-runs-again).
+  Verify a newly reviewed scratch adapter against the ordinary round
+  trip and casefold refusal if the pinned input changes.
   Keep adapter work isolated from the library and sibling checkouts.
   The [pinned adapter](https://github.com/Shinomorisama/ext4-win-driver/blob/393665e6cf7277422385154deeb8d2e4401dfa93/src/mount.rs#L984)
   looks up the path again on writes. Cover rename and path reuse with two
@@ -177,6 +175,32 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### The ordinary Windows copy baseline runs again
+
+The [Windows VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49094936520)
+passed job **151019666007** for `5d33630` with adapter `393665e`
+and shared core `f62c117`. The historical
+[successful job](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/45144727105/job/137591076177)
+retained the patch in its `ADAPTER_PATCH` log field. Its decoded
+SHA-256 is `ffbe8674b30cc91fc24aae70d43eecdf61e307be53197e30a4457c852bbfe9ab`,
+and it applied to the pinned adapter. The checked workflow applies
+the patch to its temporary checkout. The recovered local patch is
+`casefold-evidence/checked-recovery-admission/winfsp-ordinary-baseline/checked-adapter.patch`.
+
+The [ordinary fixture](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/45109907490/artifacts/14789346547)
+matches its pinned archive digest and Linux source. Windows replayed
+its archived **4,096-byte** file and verified exclusive backing-file
+access. The probe created, flushed and reread **5,123 bytes**, then
+required successful checked release and disappearance of the drive.
+
+The [retained Windows evidence](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49094936520/artifacts/16667474302)
+matches the run and all four source pins. The saved image digest is
+`db67d8b358d8864f09193dc4e0ae7ebf625cbf7de019fef776bd72483420a0b6`.
+A raw-image check found both exact payloads, verified the ext4 and
+journal superblock checksums, and confirmed RECOVER clear, journal
+sequence **5** and cursor **0**. This is the scripted ordinary
+Windows baseline. Callback tracing and writable casefold remain open.
 
 ### Saved whole-suite logs verify the output limit adjustment
 
