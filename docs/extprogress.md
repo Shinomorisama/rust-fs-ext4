@@ -205,9 +205,13 @@ The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 now builds its own Linux reference and checks the driver copy from that
 same empty image in one harness session. It records all four images,
 digests and checker reports, and requires identical cold reports for
-the completed content and verified VM shutdown. The exact-source
-workflow result is pending at push. Local formatting, example Clippy,
-workflow shell, provenance and whitespace checks passed.
+the completed content and verified VM shutdown. At `e5c6caa` all
+three filesystem checks, the cold comparison and four image digests
+passed. The [job](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49052395529)
+failed at checkout cleanup because the final digest checks changed
+directory. The fix scopes that directory change to a subshell. Its
+exact-source workflow result is pending at push. Local formatting,
+example Clippy, workflow shell, provenance and whitespace checks passed.
 
 The earlier [`5222fb7` full run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49043670155)
 exceeded the native output limit by one line and the guest limit by 48

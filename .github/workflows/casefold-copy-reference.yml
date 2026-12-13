@@ -78,11 +78,13 @@ jobs:
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/driver-plan.log
             target/debug/examples/casefold_copy_reference --journaled-content
           ' 2>&1 | tee tmp/strict-casefold-copy/session.log
-          cd tmp/strict-casefold-copy
-          sha256sum -c images.sha256
-          sha256sum -c driver-content.sha256
-          grep -Fxq 'Linux content reference passed: alias-first readback, one allocated block and two clean images' session.log
-          grep -Fxq 'Driver content matches the cold Linux reference' session.log
+          (
+            cd tmp/strict-casefold-copy
+            sha256sum -c images.sha256
+            sha256sum -c driver-content.sha256
+            grep -Fxq 'Linux content reference passed: alias-first readback, one allocated block and two clean images' session.log
+            grep -Fxq 'Driver content matches the cold Linux reference' session.log
+          )
 
       - name: Verify the archived strict fixture
         if: inputs.replay_unpublished == true
