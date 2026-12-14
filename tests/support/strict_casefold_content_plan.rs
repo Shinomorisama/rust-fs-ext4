@@ -125,11 +125,99 @@ fn strict_casefold_content_plan_and_optional_checkpoint() {
         let mut image = std::fs::File::create_new(output.join("driver-grown.img")).unwrap();
         image.write_all(&grown).unwrap();
         image.sync_all().unwrap();
-        checkpoint_strict_content(&fs, &original, buf, output);
+        checkpoint_strict_content(&fs, &original, buf, output, ContentCheckpoint::FirstBlock);
     }
     drop(fs);
     assert_eq!(dev.counts()[1..3], [0, 0]);
     assert!(dev.bytes() == original);
+}
+
+#[test]
+fn strict_casefold_grown_content_checkpoint() {
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the verified sparse-grown image");
+    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let original = std::fs::read(fixture).unwrap();
+    let dev = strict_content_device(&original, false);
+    let fs = Filesystem::mount_lazy(dev.clone()).unwrap();
+    assert!(fs.sb.is_clean() && fs.csum.enabled);
+    assert_eq!((fs.sb.block_size(), fs.sb.desc_size), (4096, 64));
+    assert_eq!(fs.sb.block_group_count(), 1);
+    let parent = fs.lookup_path_bytes(b"/fold_small").unwrap();
+    let alias = fs.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
+    let ino = alias.inode;
+    assert_eq!(alias.name, b"Copy-Probe.bin");
+    assert_eq!(fs.lookup_entry_at(parent, &alias.name).unwrap().inode, ino);
+
+    let (inode, raw) = fs.read_inode_verified(ino).unwrap();
+    assert!(inode.is_file() && inode.has_extents());
+    assert_eq!((inode.size, inode.blocks, inode.links_count), (5123, 0, 1));
+    assert_eq!(fs.map_inode_logical(&inode, 0).unwrap(), None);
+    assert_eq!(fs.map_inode_logical(&inode, 1).unwrap(), None);
+    let generation = inode.generation;
+    let payload: Vec<_> = (0..5123).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+    dev.writable.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fs.apply_pwrite_ino(InodeRef::new(ino, generation), 0, &payload),
+        Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
+    ));
+
+    dev.writable.store(false, Ordering::SeqCst);
+    let (buf, size) = fs
+        .stage_pwrite_chunk(ino, inode, raw, 0, 5123, &payload)
+        .unwrap();
+    let (staged, _) = fs.buffered_inode_verified(&buf, ino).unwrap();
+    assert_eq!(
+        (size, staged.size, staged.blocks, staged.links_count),
+        (5123, 5123, 16, 1)
+    );
+    assert_eq!(staged.generation, generation);
+    let first = fs.map_inode_logical(&staged, 0).unwrap().unwrap();
+    let second = fs.map_inode_logical(&staged, 1).unwrap().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(buf.dirty[&first], payload[..4096]);
+    assert_eq!(buf.dirty[&second][..1027], payload[4096..]);
+    assert!(buf.dirty[&second][1027..].iter().all(|&byte| byte == 0));
+
+    let staged_sb = Superblock::parse(buf.dirty[&0][1024..2048].to_vec()).unwrap();
+    assert!(fs.csum.verify_superblock(&staged_sb.raw));
+    assert_eq!(staged_sb.free_blocks_count + 2, fs.sb.free_blocks_count);
+    assert_eq!(staged_sb.free_inodes_count, fs.sb.free_inodes_count);
+    let (table, offset) = fs.sb.descriptor_location(0);
+    let descriptor = &buf.dirty[&table][offset..offset + 64];
+    assert!(fs.csum.verify_bgd(0, descriptor, 64));
+    let group = BlockGroupDescriptor::parse(descriptor, 64).unwrap();
+    let live_group = &fs.groups[0];
+    assert_eq!(group.free_blocks_count + 2, live_group.free_blocks_count);
+    assert_eq!(group.free_inodes_count, live_group.free_inodes_count);
+    assert_eq!(group.block_bitmap, live_group.block_bitmap);
+    let mut bitmap = fs.read_block(group.block_bitmap).unwrap();
+    for physical in [first, second] {
+        assert!(physical < fs.sb.blocks_count);
+        let bit = (physical - u64::from(fs.sb.first_data_block)) as u32;
+        assert!(!crate::alloc::bit_is_set(&bitmap, bit));
+        bitmap[bit as usize / 8] |= 1 << (bit % 8);
+    }
+    assert_eq!(buf.dirty[&group.block_bitmap], bitmap);
+    let coverage = (fs.sb.blocks_per_group as usize).div_ceil(8);
+    assert_eq!(
+        crate::checksum::linux_crc32c(fs.csum.seed, &bitmap[..coverage]),
+        group.block_bitmap_csum
+    );
+    let (inode_block, _) = bgd::locate_inode(&fs.sb, &fs.groups, ino).unwrap();
+    let mut expected = [0, table, group.block_bitmap, inode_block, first, second];
+    expected.sort_unstable();
+    assert_eq!(buf.dirty.keys().copied().collect::<Vec<_>>(), expected);
+    checkpoint_strict_content(
+        &fs,
+        &original,
+        buf,
+        std::path::Path::new(&output),
+        ContentCheckpoint::FullPayload,
+    );
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == original);
+    println!("inode={ino} bytes={size} tail=1027 sectors=16 staged_blocks={expected:?} source writes=0 flushes=0");
 }
 
 fn plan_strict_content_grow(
@@ -194,11 +282,18 @@ fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum ContentCheckpoint {
+    FirstBlock,
+    FullPayload,
+}
+
 fn checkpoint_strict_content(
     fs: &Filesystem,
     original: &[u8],
     buf: BlockBuffer,
     output: &std::path::Path,
+    kind: ContentCheckpoint,
 ) {
     use crate::jbd2::{journal_block_to_physical, read_checked_recovery_superblock};
     use crate::journal_writer::JournalWriter;
@@ -216,7 +311,23 @@ fn checkpoint_strict_content(
         transaction.add_write(block, bytes).unwrap();
     }
     let logged = transaction.commit_for(&before).unwrap().len();
-    assert_eq!(logged, 7);
+    let (expected_logged, expected_writes, staged_name, content_name, label) = match kind {
+        ContentCheckpoint::FirstBlock => (
+            7,
+            16,
+            "driver-staged.img",
+            "driver-content.img",
+            "Driver content",
+        ),
+        ContentCheckpoint::FullPayload => (
+            8,
+            18,
+            "driver-full-staged.img",
+            "driver-full-content.img",
+            "Driver full content",
+        ),
+    };
+    assert_eq!(logged, expected_logged);
     let journal_blocks: Vec<_> = (0..=logged as u64)
         .map(|logical| {
             journal_block_to_physical(fs, &journal_inode, logical)
@@ -232,7 +343,7 @@ fn checkpoint_strict_content(
     writer.commit(target.as_ref(), &transaction).unwrap();
     assert!(writer.is_healthy());
     let [_, writes, flushes, _] = target.counts();
-    assert_eq!((writes, flushes), (16, 4));
+    assert_eq!((writes, flushes), (expected_writes, 4));
 
     target.writable.store(false, Ordering::SeqCst);
     let checked = Filesystem::mount_lazy(target.clone()).unwrap();
@@ -256,32 +367,25 @@ fn checkpoint_strict_content(
         .iter()
         .all(|block| journal_blocks.contains(block)));
 
-    let unpublished = interrupt_strict_content(
-        fs,
-        original,
-        &transaction,
-        &journal_blocks,
-        ContentCut::BeforePublication,
-    );
-    let published = interrupt_strict_content(
-        fs,
-        original,
-        &transaction,
-        &journal_blocks,
-        ContentCut::AfterPublication,
-    );
-    for (name, image) in [
-        ("driver-staged.img", staged),
-        ("driver-content.img", journaled),
-        ("driver-unpublished.img", unpublished),
-        ("driver-published.img", published),
-    ] {
+    let write_image = |name, image: &[u8]| {
         let mut file = std::fs::File::create_new(output.join(name)).unwrap();
-        file.write_all(&image).unwrap();
+        file.write_all(image).unwrap();
         file.sync_all().unwrap();
+    };
+    if matches!(kind, ContentCheckpoint::FirstBlock) {
+        for (name, cut) in [
+            ("driver-unpublished.img", ContentCut::BeforePublication),
+            ("driver-published.img", ContentCut::AfterPublication),
+        ] {
+            let interrupted =
+                interrupt_strict_content(fs, original, &transaction, &journal_blocks, cut);
+            write_image(name, &interrupted);
+        }
     }
+    write_image(staged_name, &staged);
+    write_image(content_name, &journaled);
     println!(
-        "Driver content checkpoint: {writes} writes, {flushes} flushes, sequence {} -> {}, cursor {}, journal differences {differences:?}",
+        "{label} checkpoint: {writes} writes, {flushes} flushes, sequence {} -> {}, cursor {}, journal differences {differences:?}",
         before.sequence, after.sequence, after.start
     );
 }

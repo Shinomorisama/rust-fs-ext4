@@ -15,7 +15,8 @@ parent = os.fsencode(os.environ["MNT"]) + b"/fold_small"
 stored = parent + b"/Copy-Probe.bin"
 alias = parent + b"/copy-probe.bin"
 names = [b"Caf\xc3\xa9", b"Copy-Probe.bin", b"ReadMe"]
-payload = bytes((i * 29 + 7) % 256 for i in range(4096))
+full_payload = bytes((i * 29 + 7) % 256 for i in range(5123))
+payload = full_payload[:4096]
 
 
 def create_empty(path):
@@ -28,10 +29,11 @@ if phase == "create":
     assert sorted(os.listdir(parent)) == [names[0], names[2]]
     create_empty(stored)
     assert outcome(lambda: create_empty(alias)) == errno.EEXIST
-elif phase == "write":
+elif phase in ("write", "write-full"):
+    data, initial_size = (full_payload, 5123) if phase == "write-full" else (payload, 0)
     with open(alias, "r+b", buffering=0) as stream:
-        assert os.fstat(stream.fileno()).st_size == 0
-        assert os.pwrite(stream.fileno(), payload, 0) == len(payload)
+        assert os.fstat(stream.fileno()).st_size == initial_size
+        assert os.pwrite(stream.fileno(), data, 0) == len(data)
         os.fsync(stream.fileno())
 elif phase == "grow":
     with open(alias, "r+b", buffering=0) as stream:
@@ -39,11 +41,11 @@ elif phase == "grow":
         os.ftruncate(stream.fileno(), 5123)
         os.fsync(stream.fileno())
 else:
-    assert phase in ("empty", "content", "grown")
     expected, sectors, allocated = {
         "empty": (b"", 0, 0),
         "content": (payload, 8, 1),
         "grown": (bytes(5123), 0, 0),
+        "full-content": (full_payload, 16, 2),
     }[phase]
     # Open the alias first, before enumerating the directory or opening its stored name.
     with open(alias, "rb") as stream:

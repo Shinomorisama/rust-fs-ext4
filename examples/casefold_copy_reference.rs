@@ -294,48 +294,73 @@ fn recover_driver_content(dir: &Path, published: bool) {
 }
 
 #[cfg(unix)]
-fn compare_sparse_grow(dir: &Path) {
+fn compare_grown_content(dir: &Path, full_write: bool) {
     use std::fmt::Write as _;
 
-    let empty = dir.join("empty.img");
-    let before = fs::read(&empty).unwrap();
+    let (input, label, operation, readback, allocated) = if full_write {
+        (
+            "driver-grown",
+            "full-content",
+            "write-full",
+            "full-content",
+            2,
+        )
+    } else {
+        ("empty", "sparse-grow", "grow", "grown", 0)
+    };
+    let input = dir.join(format!("{input}.img"));
+    let before = fs::read(&input).unwrap();
     let sb = Superblock::parse(before[1024..2048].to_vec()).unwrap();
-    let reference = dir.join("linux-grown.img");
+    let reference = dir.join(format!("linux-{readback}.img"));
     let reference = reference.to_str().unwrap();
     fs::write(reference, &before).unwrap();
     save(
         dir,
-        "grow",
-        guest_kernel_write(reference, &content_guest("grow")),
+        operation,
+        guest_kernel_write(reference, &content_guest(operation)),
     );
 
     let mut hashes = String::new();
-    for phase in ["linux-grown", "driver-grown"] {
+    for phase in [format!("linux-{readback}"), format!("driver-{readback}")] {
         let name = format!("{phase}.img");
         let path = dir.join(&name);
         let image = path.to_str().unwrap();
         let finished = fs::read(image).unwrap();
         save(
             dir,
-            phase,
-            guest_kernel_read(image, &content_guest("grown")),
+            &phase,
+            guest_kernel_read(image, &content_guest(readback)),
         );
-        let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, phase);
+        let (blocks, inodes, group_blocks, group_inodes) =
+            check_reference_image(image, dir, &phase);
         assert_eq!(
             (blocks, inodes),
-            (sb.free_blocks_count, sb.free_inodes_count)
+            (sb.free_blocks_count - allocated, sb.free_inodes_count)
         );
         assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
         assert!(fs::read(image).unwrap() == finished);
         writeln!(&mut hashes, "{}  {name}", sha256_hex(&finished)).unwrap();
     }
     assert_eq!(
-        fs::read(dir.join("linux-grown.json")).unwrap(),
-        fs::read(dir.join("driver-grown.json")).unwrap()
+        fs::read(dir.join(format!("linux-{readback}.json"))).unwrap(),
+        fs::read(dir.join(format!("driver-{readback}.json"))).unwrap()
     );
-    assert!(fs::read(&empty).unwrap() == before);
-    fs::write(dir.join("sparse-grow.sha256"), hashes).unwrap();
-    println!("Linux and the staged sparse grow agree on all 5123 bytes and zero allocated sectors");
+    assert!(fs::read(&input).unwrap() == before);
+    if full_write {
+        let staged = fs::read(dir.join("driver-full-staged.img")).unwrap();
+        writeln!(
+            &mut hashes,
+            "{}  driver-full-staged.img",
+            sha256_hex(&staged)
+        )
+        .unwrap();
+        println!("Linux and the checkpointed driver agree on all 5123 payload bytes and two allocated blocks");
+    } else {
+        println!(
+            "Linux and the staged sparse grow agree on all 5123 bytes and zero allocated sectors"
+        );
+    }
+    fs::write(dir.join(format!("{label}.sha256")), hashes).unwrap();
 }
 
 #[cfg(unix)]
@@ -347,7 +372,8 @@ fn main() {
         Some("--journaled-content") => return compare_driver_content(&dir),
         Some("--recover-unpublished-content") => return recover_driver_content(&dir, false),
         Some("--recover-published-content") => return recover_driver_content(&dir, true),
-        Some("--sparse-grow") => return compare_sparse_grow(&dir),
+        Some("--sparse-grow") => return compare_grown_content(&dir, false),
+        Some("--full-content") => return compare_grown_content(&dir, true),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),
