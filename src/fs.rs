@@ -724,6 +724,19 @@ pub const MAX_SYMLINKS: u32 = 40;
 /// measured tree (#68).
 pub const DEFAULT_CACHE_BLOCKS: usize = 256;
 
+// Bounds for the single-group strict copy profile.
+const STRICT_COPY_OWNERSHIP_LIMITS: crate::ownership::Limits = crate::ownership::Limits {
+    groups: 3,
+    inode_bits: 32_768,
+    inodes: 2048,
+    claims: 4096,
+    tree_claims: 1024,
+    reads: 8192,
+    tree_records: 16_384,
+    bitmap_bytes: 64 * 1024,
+    memory_bytes: 1024 * 1024,
+};
+
 impl Filesystem {
     /// Open an exclusively owned, backed-up device with checked journal recovery.
     /// Opening this writable handle is already a mutation: retain an external
@@ -755,6 +768,105 @@ impl Filesystem {
             .map(|w| Mutex::new(w.holding_needs_recovery()));
         fs.recover_orphans()?;
         fs.refresh_metadata()?;
+        Ok(fs)
+    }
+
+    /// Enter a private checked session from a clean strict casefold image.
+    /// The caller holds exclusive backing-device access through finish or failure.
+    #[allow(dead_code)] // Exercised by the private copy comparison.
+    fn mount_strict_copy_checked(dev: Arc<dyn BlockDevice>, parent: &[u8]) -> Result<Self> {
+        use crate::features::{Compat, Incompat, RoCompat};
+        use crate::superblock::{CasefoldEncoding, EXT4_VALID_FS};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut fs = Self::load_mount(
+            dev,
+            DEFAULT_CACHE_BLOCKS,
+            Arc::new(crate::runtime::SystemRuntime),
+        )?;
+        if !fs.dev.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        let sb = &fs.sb;
+        let compat = Compat::HAS_JOURNAL | Compat::DIR_INDEX;
+        let incompat =
+            Incompat::FILETYPE | Incompat::EXTENTS | Incompat::BIT64 | Incompat::CASEFOLD;
+        let ro_compat = RoCompat::SPARSE_SUPER
+            | RoCompat::LARGE_FILE
+            | RoCompat::HUGE_FILE
+            | RoCompat::METADATA_CSUM;
+        if (
+            sb.block_size(),
+            sb.inode_size,
+            sb.desc_size,
+            sb.block_group_count(),
+        ) != (4096, 256, 64, 1)
+            || sb.feature_compat != compat.bits()
+            || sb.feature_incompat != incompat.bits()
+            || sb.feature_ro_compat != ro_compat.bits()
+            || sb.state != EXT4_VALID_FS
+            || sb.last_orphan != 0
+            || sb.casefold_encoding()? != Some(CasefoldEncoding::Utf8_12_1 { strict: true })
+        {
+            return Err(Error::Unsupported(
+                "strict copy requires a clean casefold profile",
+            ));
+        }
+
+        let journal = crate::jbd2::read_checked_recovery_superblock(&fs)?.ok_or(
+            Error::Unsupported("strict copy requires an internal journal"),
+        )?;
+        if !journal.is_clean()
+            || journal.errno != 0
+            || !journal.uses_64bit()
+            || !journal.uses_csum_v3()
+        {
+            return Err(Error::Unsupported(
+                "strict copy requires a clean checksum-v3 journal",
+            ));
+        }
+        let owners =
+            crate::ownership::build(&fs, &BlockBuffer::new(4096), STRICT_COPY_OWNERSHIP_LIMITS)?;
+        let owned_blocks: u64 = owners
+            .claims
+            .iter()
+            .map(|claim| claim.end - claim.start)
+            .sum();
+        if sb.blocks_count.checked_sub(owned_blocks) != Some(sb.free_blocks_count)
+            || sb.inodes_count.checked_sub(owners.inodes.len() as u32) != Some(sb.free_inodes_count)
+            || u64::from(fs.groups[0].free_blocks_count) != sb.free_blocks_count
+            || fs.groups[0].free_inodes_count != sb.free_inodes_count
+        {
+            return Err(Error::Corrupt("strict copy allocation counts"));
+        }
+
+        let parent = fs.resolve_dir(parent)?;
+        let (inode, _) = fs.live_dir(parent.into())?;
+        let block = fs
+            .linear_create_data_block(&inode)?
+            .ok_or(Error::Unsupported(
+                "strict copy requires a small linear casefold parent",
+            ))?;
+        let data = fs.read_block(block)?;
+        if !crate::dir::has_csum_tail(&data) {
+            return Err(Error::BadChecksum {
+                what: "strict copy parent directory",
+            });
+        }
+        crate::dir::parse_block_verified(&data, true, parent, inode.generation, &fs.csum)?;
+
+        let writer = crate::journal_writer::JournalWriter::open(&fs)?
+            .ok_or(Error::Corrupt("strict copy journal writer is absent"))?
+            .holding_needs_recovery();
+        writer.verify_checked_checkpoint(fs.dev.as_ref())?;
+        fs.journal = Some(Mutex::new(writer));
+        fs.managed_recovery = true;
+        // A marker callback can change the disk before failing. Suppress
+        // best-effort cleanup until both mount markers are durable.
+        fs.operation_failed.store(true, SeqCst);
+        fs.mark_not_clean_once()?;
+        fs.set_recovery_marker(true)?;
+        fs.operation_failed.store(false, SeqCst);
         Ok(fs)
     }
 
@@ -1019,9 +1131,8 @@ impl Filesystem {
         Self::mount_inner(dev, false, DEFAULT_CACHE_BLOCKS, runtime)
     }
 
-    fn mount_inner(
+    fn load_mount(
         dev: Arc<dyn BlockDevice>,
-        defer_replay: bool,
         cache_blocks: usize,
         runtime: Arc<dyn crate::runtime::Runtime>,
     ) -> Result<Self> {
@@ -1047,7 +1158,7 @@ impl Filesystem {
             cache_blocks,
         ));
         let dev: Arc<dyn BlockDevice> = cache.clone();
-        let mut fs = Self {
+        Ok(Self {
             operation: crate::operation::Control::new(),
             operation_failed: std::sync::atomic::AtomicBool::new(false),
             runtime,
@@ -1064,7 +1175,16 @@ impl Filesystem {
             direct_commit_failed: std::sync::atomic::AtomicBool::new(false),
             replay_pending: std::sync::atomic::AtomicBool::new(false),
             state_found: std::sync::atomic::AtomicU16::new(0),
-        };
+        })
+    }
+
+    fn mount_inner(
+        dev: Arc<dyn BlockDevice>,
+        defer_replay: bool,
+        cache_blocks: usize,
+        runtime: Arc<dyn crate::runtime::Runtime>,
+    ) -> Result<Self> {
+        let mut fs = Self::load_mount(dev, cache_blocks, runtime)?;
 
         // Replay a dirty journal: onto the device if it is writable (below,
         // after the write-breaking check), into the cache if it is not. A

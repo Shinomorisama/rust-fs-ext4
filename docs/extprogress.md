@@ -12,17 +12,16 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · build the private checked mount from the clean strict proof.**
-Recover the exact-source [admission refusal control](#the-clean-strict-copy-needs-a-checked-mount-entry)
+**Next `do next` · qualify one guarded create on the private checked mount.**
+Recover the exact-source [private mount and release result](#the-private-checked-mount-verifies-the-clean-strict-fixture)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing admission evidence as the batch. After it
-passes, add a private checked mount entry in `src/fs.rs` for the clean strict
-4 KiB fixture. On one exclusively held device, validate the narrow profile,
-empty journal, orphan state and bounded ownership before writing either
-mount marker. Require the resulting session to pass `checked_ownership`
-and release cleanly. Prove a constrained-profile refusal leaves every byte
-untouched. Keep public casefold write refusal, and stop after the private
-mount-and-release result.
+Resolve any failed or missing mount evidence as the batch. After it passes,
+use `mount_strict_copy_checked` to open the disposable strict fixture.
+Under one guard, verify the small linear parent and current ownership,
+stage `Copy-Probe.bin`, and verify staged ownership before publication.
+Reuse the checked create commit and confirm one empty inode, alternate
+spelling lookup, duplicate refusal, clean release and Linux readback.
+Keep public casefold write refusal. Stop after the private create result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -43,7 +42,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | Stage | Purpose | Current evidence and remaining work |
 |---|---|---|
 | 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
-| 1 | Recognize filesystem and directory policy | **Active.** The clean strict fixture passes journal and ownership checks locally. A private checked mount entry is needed. Public casefold writes stay blocked volume-wide. |
+| 1 | Recognize filesystem and directory policy | **Active.** The private checked mount validates the clean strict profile and releases it byte-identically in the local control. Exact-source VM verification is pending at push. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | Linux verified the private copy, live sparse resize and live positional write. The updated ordinary WinFsp copy passed. Broader namespace qualification remains open. |
@@ -177,6 +176,27 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The private checked mount verifies the clean strict fixture
+
+`mount_strict_copy_checked` loads and validates metadata on the same
+exclusively held device it will prepare. Before either mount marker write,
+it checks the one-group, 4 KiB strict profile, empty orphan chain,
+checksum-v3 journal at cursor zero, bounded ownership and free counts,
+and the checksum of the selected linear casefold parent. The existing
+mount loader supplies the parsed metadata. The private entry validates
+the live journal writer before it writes the markers.
+
+The local check opens the verified strict image, confirms both markers
+and a successful `checked_ownership`, then releases the image
+byte-identically. A recovery-marked fixture, a mismatched allocation count
+and an out-of-profile parent each refuse with zero writes and flushes.
+An injected second marker flush error leaves recovery set and skips
+drop-time cleanup. Public create still refuses on the private mount.
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+repeats the checks on a fresh Linux fixture. Exact-source verification
+is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-checked-mount/`.
+
 ### The clean strict copy needs a checked mount entry
 
 The tested WinFsp adapter opens the device through
@@ -205,7 +225,9 @@ with a mount guard and a device that advertises writes. Public create and
 checked writable mount also refuse. Device bytes and the zero write and
 flush counts are verified. The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 runs the same control before the private copy tests on its fresh Linux
-fixture. Exact-source results are pending at push.
+fixture. The [exact-source run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49347252191)
+and [verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49347252191/artifacts/16788534092)
+confirm the result on `c79b9f8`.
 
 ### WinFsp traces the guarded inode copy
 

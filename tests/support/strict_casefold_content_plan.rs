@@ -731,7 +731,7 @@ fn plan_strict_content_grow(
 fn strict_copy_admission_requires_a_checked_view() {
     use crate::inode_roles::Role;
     use crate::jbd2::read_checked_recovery_superblock;
-    use crate::ownership::{self, Limits};
+    use crate::ownership;
 
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
         .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
@@ -763,17 +763,7 @@ fn strict_copy_admission_requires_a_checked_view() {
     assert!(journal.is_clean() && journal.uses_64bit() && journal.uses_csum_v3());
 
     let empty = BlockBuffer::new(4096);
-    let limits = Limits {
-        groups: 3,
-        inode_bits: 32_768,
-        inodes: 2048,
-        claims: 4096,
-        tree_claims: 1024,
-        reads: 8192,
-        tree_records: 16_384,
-        bitmap_bytes: 64 * 1024,
-        memory_bytes: 1024 * 1024,
-    };
+    let limits = crate::fs::STRICT_COPY_OWNERSHIP_LIMITS;
     let owners = ownership::build(&fs, &empty, limits).unwrap();
     assert!(owners.inodes.iter().any(|record| record.ino == parent
         && record.generation == dir.generation
@@ -816,6 +806,82 @@ fn strict_copy_admission_requires_a_checked_view() {
     assert_eq!(dev.counts()[1..3], [0, 0]);
     assert!(dev.bytes() == original);
     println!("Strict clean preflight: {} allocated inodes, {} ownership ranges, {blocks} owned blocks, {} charged reads, journal cursor {}; checked view and public write routes refused with zero writes and flushes", owners.inodes.len(), owners.claims.len(), owners.charged_reads, journal.start);
+}
+
+#[test]
+fn strict_copy_checked_mount_releases_the_clean_fixture() {
+    use crate::jbd2::read_checked_recovery_superblock;
+
+    const PARENT: &[u8] = b"/fold_small";
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
+    let original = std::fs::read(fixture).unwrap();
+    let dev = strict_content_device(&original, true);
+    let recover = features::Incompat::RECOVER.bits();
+    let fs = Filesystem::mount_strict_copy_checked(dev.clone(), PARENT).unwrap();
+    assert_eq!(dev.counts()[1..3], [2, 2]);
+    assert!(!fs.sb.is_clean());
+    assert_ne!(fs.sb.feature_incompat & recover, 0);
+    fs.checked_ownership(None).unwrap();
+    let journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
+    assert_eq!(journal.start, 0);
+    let parent = fs.lookup_path_bytes(PARENT).unwrap();
+    assert!(
+        matches!(fs.apply_create_at(parent, b"Copy-Probe.bin", 0o644), Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits())
+    );
+    assert_eq!(dev.counts()[1..3], [2, 2]);
+    fs.finish().unwrap();
+    assert_eq!(dev.counts()[1..3], [4, 5]);
+    assert!(dev.bytes() == original);
+
+    // A recovery-marked input goes to recovery qualification, not this clean entry.
+    let mut pending = original.clone();
+    crate::journal_apply::set_needs_recovery_in(&mut pending[1024..2048], true);
+    let dev = strict_content_device(&pending, true);
+    assert!(matches!(
+        Filesystem::mount_strict_copy_checked(dev.clone(), PARENT),
+        Err(Error::Unsupported(
+            "strict copy requires a clean casefold profile"
+        ))
+    ));
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == pending);
+
+    let mut miscounted = original.clone();
+    let sb = &mut miscounted[1024..2048];
+    let blocks = u32::from_le_bytes(sb[12..16].try_into().unwrap());
+    sb[12..16].copy_from_slice(&(blocks + 1).to_le_bytes());
+    let checksum = crate::checksum::linux_crc32c(!0, &sb[..1020]);
+    sb[1020..1024].copy_from_slice(&checksum.to_le_bytes());
+    let dev = strict_content_device(&miscounted, true);
+    assert!(matches!(
+        Filesystem::mount_strict_copy_checked(dev.clone(), PARENT),
+        Err(Error::Corrupt("strict copy allocation counts"))
+    ));
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == miscounted);
+
+    let dev = strict_content_device(&original, true);
+    assert!(matches!(
+        Filesystem::mount_strict_copy_checked(dev.clone(), b"/"),
+        Err(Error::Unsupported(
+            "strict copy requires a small linear casefold parent"
+        ))
+    ));
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == original);
+
+    let dev = strict_content_device(&original, true);
+    dev.fail_flush.store(2, Ordering::SeqCst);
+    assert!(
+        matches!(Filesystem::mount_strict_copy_checked(dev.clone(), PARENT), Err(Error::Io(error)) if error.to_string() == "injected flush failure")
+    );
+    assert_eq!(dev.counts()[1..3], [2, 2]);
+    let failed = Superblock::read(dev.as_ref()).unwrap();
+    assert!(!failed.is_clean());
+    assert_ne!(failed.feature_incompat & recover, 0);
+
+    println!("Private strict checked mount verified and released byte-identically; unsupported profiles refused with zero writes and flushes; failed marker flush kept recovery set");
 }
 
 fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {
