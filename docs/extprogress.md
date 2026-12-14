@@ -12,17 +12,17 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · identify the first remaining admission condition for a strict copy.**
-Recover the exact-source [guarded WinFsp comparison](#winfsp-traces-the-guarded-inode-copy)
-from the [checked workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-winfsp-checked.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing Windows or cold Linux copy evidence as the
-batch. After it passes, compare the now-exercised copy entries with the
-[write conditions](#conditions-still-required-before-enabling-writes).
-Trace the reachable operations for the strict 4 KiB linear fixture and
-record the first missing admission check with an executed refusal control.
-Use the current private ownership and journal checks where they apply.
-Keep the public casefold write refusal. Stop after identifying that one
-condition and the exact code and evidence needed to resolve it.
+**Next `do next` · build the private checked mount from the clean strict proof.**
+Recover the exact-source [admission refusal control](#the-clean-strict-copy-needs-a-checked-mount-entry)
+from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
+Resolve any failed or missing admission evidence as the batch. After it
+passes, add a private checked mount entry in `src/fs.rs` for the clean strict
+4 KiB fixture. On one exclusively held device, validate the narrow profile,
+empty journal, orphan state and bounded ownership before writing either
+mount marker. Require the resulting session to pass `checked_ownership`
+and release cleanly. Prove a constrained-profile refusal leaves every byte
+untouched. Keep public casefold write refusal, and stop after the private
+mount-and-release result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -43,13 +43,13 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | Stage | Purpose | Current evidence and remaining work |
 |---|---|---|
 | 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
-| 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
+| 1 | Recognize filesystem and directory policy | **Active.** The clean strict fixture passes journal and ownership checks locally. A private checked mount entry is needed. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** Linux verified the full private copy across separate guards and the live sparse-resize entry. The live Rust and C positional write passed locally, with its Linux checks pending at push. Broader namespace qualification remains open. |
+| 4 | Create and change files and directories | Linux verified the private copy, live sparse resize and live positional write. The updated ordinary WinFsp copy passed. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Explicit guarded flush and checked release passed on the disposable copy. The injected flush failure prevented release and kept the recovery marker. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary Windows trace identified sparse resize before the first write. The refreshed trace requires generation-bound callbacks and cold Linux verification. Its exact-source runs are pending at push. Writable casefold and hardware remain open. |
+| 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -177,6 +177,36 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The clean strict copy needs a checked mount entry
+
+The tested WinFsp adapter opens the device through
+`fs_ext4_mount_recovering_with_callbacks`. `Filesystem::mount_recovering`
+first calls `mount_lazy`, whose writable feature check returns the casefold
+refusal before replay, journal creation or mount-marker writes. The read-only
+path can verify the encoding and read the fixture. `checked_ownership` requires
+a live managed mount with a clean journal cursor, the recovery marker set
+and an empty orphan chain. The private copy test currently assembles that
+state on its disposable device.
+
+The copy callbacks reach the guarded create, inode truncate, inode pwrite
+and inode timestamp entries. Those entries share a volume write verdict.
+`flush` checks checkpoint health and `finish` clears the recovery marker
+after a successful release. The first missing step is a private mount entry
+that uses the clean profile and ownership proof on the same exclusively held
+device to establish the checked writer. Keep the existing public verdict,
+including on devices whose advertised writability changes after mount.
+
+The local refusal control uses the verified populated strict fixture, SHA-256
+`01262efb4e6446c5ba445afe45d63265902a94cc0ea8eed84055f1c09c7929cc`.
+It confirms the checksum-v3 journal at cursor zero and accounts for **1,020**
+allocated inodes, **1,017** ownership ranges and **3,080** owned blocks using
+**1,028** charged reads. The same fixture fails the checked-view check even
+with a mount guard and a device that advertises writes. Public create and
+checked writable mount also refuse. Device bytes and the zero write and
+flush counts are verified. The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+runs the same control before the private copy tests on its fresh Linux
+fixture. Exact-source results are pending at push.
+
 ### WinFsp traces the guarded inode copy
 
 The [checked Windows workflow](../.github/workflows/casefold-winfsp-checked.yml)
@@ -191,8 +221,13 @@ the runner checkout and archived with its digest. Its SHA-256 is
 The same run passes the exact released image to the pinned Linux VM. It
 checks the replayed reference, exclusive-create control and traced copy
 payloads and requires a clean non-repairing filesystem check. The strict
-refusal and read-only mode retains its existing patch and image. Exact-source
-results are pending at push. Local evidence is under
+refusal and read-only mode retains its existing patch and image. The
+[Windows and cold Linux run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237420378)
+and [strict control](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237419969)
+passed on `494e147`. The
+[full CI guest job](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237337082/job/151476363394)
+stopped while Vagrant was waiting for SSH at the directory-index test suite.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-guarded-copy/`.
 
 ### Live positional write guards the file through commit

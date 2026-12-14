@@ -94,6 +94,10 @@ jobs:
             target/debug/examples/casefold_copy_reference --timestamp
             chmod a-w "$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img"
             FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
+              cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_copy_admission_requires_a_checked_view -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/admission-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/admission-plan.log
+            FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_create_then_grow_checked -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/create-grow-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/create-grow-plan.log

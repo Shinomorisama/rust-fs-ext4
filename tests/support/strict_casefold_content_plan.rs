@@ -727,6 +727,97 @@ fn plan_strict_content_grow(
     grown
 }
 
+#[test]
+fn strict_copy_admission_requires_a_checked_view() {
+    use crate::inode_roles::Role;
+    use crate::jbd2::read_checked_recovery_superblock;
+    use crate::ownership::{self, Limits};
+
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
+    let original = std::fs::read(fixture).unwrap();
+    let dev = strict_content_device(&original, false);
+    let fs = Filesystem::mount_lazy(dev.clone()).unwrap();
+    assert_eq!(
+        (
+            fs.sb.block_size(),
+            fs.sb.block_group_count(),
+            fs.sb.desc_size
+        ),
+        (4096, 1, 64)
+    );
+    assert_eq!(
+        fs.sb.casefold_encoding().unwrap(),
+        Some(crate::superblock::CasefoldEncoding::Utf8_12_1 { strict: true })
+    );
+    assert!(fs.sb.is_clean() && fs.csum.enabled);
+    assert_eq!(fs.sb.last_orphan, 0);
+    let parent = fs.lookup_path_bytes(b"/fold_small").unwrap();
+    let (dir, _) = fs.read_inode_verified(parent).unwrap();
+    assert!(fs.linear_create_data_block(&dir).unwrap().is_some());
+    assert!(matches!(
+        fs.lookup_entry_at(parent, b"Copy-Probe.bin"),
+        Err(Error::NotFound)
+    ));
+    let journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
+    assert!(journal.is_clean() && journal.uses_64bit() && journal.uses_csum_v3());
+
+    let empty = BlockBuffer::new(4096);
+    let limits = Limits {
+        groups: 3,
+        inode_bits: 32_768,
+        inodes: 2048,
+        claims: 4096,
+        tree_claims: 1024,
+        reads: 8192,
+        tree_records: 16_384,
+        bitmap_bytes: 64 * 1024,
+        memory_bytes: 1024 * 1024,
+    };
+    let owners = ownership::build(&fs, &empty, limits).unwrap();
+    assert!(owners.inodes.iter().any(|record| record.ino == parent
+        && record.generation == dir.generation
+        && record.role == Role::Directory));
+    assert!(owners
+        .inodes
+        .iter()
+        .any(|record| record.ino == fs.sb.journal_inode && record.role == Role::Journal));
+    assert_eq!(
+        owners.inodes.len() as u32,
+        fs.sb.inodes_count - fs.sb.free_inodes_count
+    );
+    let blocks: u64 = owners
+        .claims
+        .iter()
+        .map(|claim| claim.end - claim.start)
+        .sum();
+    assert_eq!(blocks, fs.sb.blocks_count - fs.sb.free_blocks_count);
+
+    // Advertising writability and taking a guard do not create a checked view.
+    dev.writable.store(true, Ordering::SeqCst);
+    let held = fs.try_enter_operation().unwrap();
+    let stamp = held.stamp().unwrap();
+    assert!(matches!(
+        ownership::build_in_operation(&fs, &empty, limits, &held),
+        Err(Error::Unsupported(
+            "ownership requires a checked post-replay view"
+        ))
+    ));
+    held.check(stamp).unwrap();
+    drop(held);
+    let casefold = features::Incompat::CASEFOLD.bits();
+    assert!(
+        matches!(fs.apply_create_at(parent, b"Copy-Probe.bin", 0o644), Err(Error::UnsupportedIncompat(bits)) if bits == casefold)
+    );
+    assert!(
+        matches!(Filesystem::mount_recovering(dev.clone()), Err(Error::UnsupportedIncompat(bits)) if bits == casefold)
+    );
+    drop(fs);
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == original);
+    println!("Strict clean preflight: {} allocated inodes, {} ownership ranges, {blocks} owned blocks, {} charged reads, journal cursor {}; checked view and public write routes refused with zero writes and flushes", owners.inodes.len(), owners.claims.len(), owners.charged_reads, journal.start);
+}
+
 fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {
     Arc::new(Device {
         bytes: Mutex::new(original.to_vec()),
