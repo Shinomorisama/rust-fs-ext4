@@ -12,18 +12,18 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · add the modification time to the private checked copy.**
-Recover the exact-source [joined payload comparison](#one-checked-session-creates-resizes-and-writes-the-file)
+**Next `do next` · verify explicit flush and checked release after the copy.**
+Recover the exact-source [joined modification-time comparison](#the-checked-copy-sets-modification-time-on-the-live-inode)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing joined payload evidence as the batch. After
-it passes, extend the same guarded create, resize and write session with
-the traced modification-time update. Reuse the isolated timestamp check's
-fixed time and access-time omission. Use the live inode number and
-generation already held by the copy. Verify matching cold Linux readback
-of mtime, preserved atime, the 5,123-byte payload, both allocated blocks,
-one inode and exact spelling. Compare both paths starting from the same
-pre-create fixture. Keep the earlier controls and public write refusal.
-Stop after the joined timestamp result.
+Resolve any failed or missing joined timestamp evidence as the batch.
+After it passes, reuse the private copy session for an explicit guarded
+flush followed by checked release. Confirm the flush keeps the recovery
+marker set with an empty journal, and that successful `finish` clears the
+marker. On a separate disposable image, fail the explicit flush and
+require an error and no clean release. Retain the failure image and verify
+the successful release in Linux using the stored name, alias, full
+payload, timestamp and allocation checks. Keep the earlier controls and
+public write refusal. Stop after one flush-and-release result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** Linux verified joined create and resize. The full write on that same live inode passed locally and its Linux comparison is pending at push. Joined modification time, broader ownership and other namespace operations need qualification. |
+| 4 | Create and change files and directories | **Active.** Linux verified create, resize and full write on one live inode. The joined modification-time update passed locally and its Linux comparison is pending at push. Broader ownership and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | **Active.** Ordinary copy, flush and release passed, and the native Windows trace identified the sparse resize before the first write. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
@@ -178,6 +178,27 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The checked copy sets modification time on the live inode
+
+The private copy keeps the same inode number and generation through create,
+sparse resize, the complete 5,123-byte write and the modification-time
+commit. The guarded commit uses the same planner as the standalone test
+with mtime **1700000123.456789100** Unix seconds and access time omitted.
+The plan preserves all inode fields outside mtime, ctime and the checksum.
+The private test checks the reopened inode's access and modification times
+and retains the pre-update access time. The public timestamp entry still
+refuses the casefold volume.
+
+The local input was `fixture.img` from the verified joined payload archive,
+SHA-256 `7bcd8da9f43668219debefd4534895905af1b48dc86482dc9af97cae678555a8`.
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+builds both copies from a fresh common fixture. Each cold read checks its
+own preserved access time and the shared expected modification time, along
+with the full payload, two data blocks, one new inode and exact spelling.
+Both released images must pass the filesystem checker. The exact-source
+Linux comparison is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-casefold-checked-copy-mtime/`.
+
 ### One checked session creates, resizes and writes the file
 
 Starting from the populated strict linear fixture, the private test
@@ -194,8 +215,12 @@ SHA-256 `92080217f47bcd623623b00ad665fbd53cc60ddf6c8b36cda5355725e42233fb`.
 The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 starts Linux and the private driver from a freshly generated common fixture.
 It requires matching cold alias readback, all payload bytes, one new inode,
-two new data blocks and two clean checker reports. The exact-source Linux
-comparison is pending at push. Local evidence is under
+two new data blocks and two clean checker reports. The
+[exact-source comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49206410291)
+passed on `cb2bfae`. The verified
+[archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49206410291/artifacts/16714872443)
+has SHA-256 `f939971d0f670e23eddb9cb29fd403a3b499cb57ac16d3c5da09632013efe04f`.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-casefold-checked-copy-content/`.
 
 ### Create and resize share one checked session

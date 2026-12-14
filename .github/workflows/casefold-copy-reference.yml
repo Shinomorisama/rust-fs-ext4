@@ -103,6 +103,11 @@ jobs:
               2>&1 | tee tmp/strict-casefold-copy/copy-content-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/copy-content-plan.log
             target/debug/examples/casefold_copy_reference --copy-content
+            FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
+              cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_create_grow_write_mtime_checked -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/copy-timestamp-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/copy-timestamp-plan.log
+            target/debug/examples/casefold_copy_reference --copy-timestamp
           ' 2>&1 | tee tmp/strict-casefold-copy/session.log
           (
             cd tmp/strict-casefold-copy
@@ -115,6 +120,7 @@ jobs:
             sha256sum -c timestamp.sha256
             sha256sum -c create-grow.sha256
             sha256sum -c copy-content.sha256
+            sha256sum -c copy-timestamp.sha256
             grep -Fxq 'Linux content reference passed: alias-first readback, one allocated block and two clean images' session.log
             grep -Fxq 'Driver content matches the cold Linux reference' session.log
             grep -Fxq 'Linux keeps the file empty after an unpublished content transaction' session.log
@@ -124,6 +130,7 @@ jobs:
             grep -Fxq 'Linux and the checkpointed driver agree on modification time and preserve access time and payload' session.log
             grep -Fxq 'Linux and the checked driver agree on create followed by sparse resize in one session' session.log
             grep -Fxq 'Linux and the checked driver agree on the 5123-byte payload after create and resize in one session' session.log
+            grep -Fxq 'Linux and the checked driver agree on the payload and modification time after one copy session' session.log
           )
 
       - name: Verify the archived strict fixture

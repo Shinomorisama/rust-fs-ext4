@@ -25,12 +25,22 @@ def create_empty(path):
         pass
 
 
+def set_mtime(fd):
+    before = os.fstat(fd)
+    assert before.st_mtime_ns != mtime_ns
+    os.utime(fd, ns=(before.st_atime_ns, mtime_ns))
+    os.fsync(fd)
+    after = os.fstat(fd)
+    assert (after.st_atime_ns, after.st_mtime_ns) == (before.st_atime_ns, mtime_ns)
+    return before.st_atime_ns
+
+
 phase, = sys.argv[1:]
-if phase in ("create", "create-grow", "create-grow-write"):
+if phase in ("create", "create-grow", "create-grow-write", "create-grow-write-mtime"):
     assert sorted(os.listdir(parent)) == [names[0], names[2]]
     with open(stored, "xb") as stream:
         assert outcome(lambda: create_empty(alias)) == errno.EEXIST
-        if phase in ("create-grow", "create-grow-write"):
+        if phase != "create":
             fd = stream.fileno()
             before = os.fstat(fd)
             assert (before.st_size, before.st_blocks) == (0, 0)
@@ -38,11 +48,13 @@ if phase in ("create", "create-grow", "create-grow-write"):
             os.fsync(fd)
             after = os.fstat(fd)
             assert (after.st_ino, after.st_size, after.st_blocks) == (before.st_ino, 5123, 0)
-            if phase == "create-grow-write":
+            if phase in ("create-grow-write", "create-grow-write-mtime"):
                 assert os.pwrite(fd, full_payload, 0) == len(full_payload)
                 os.fsync(fd)
                 written = os.fstat(fd)
                 assert (written.st_ino, written.st_size, written.st_blocks) == (before.st_ino, 5123, 16)
+                if phase == "create-grow-write-mtime":
+                    print(json.dumps({"atime_ns": set_mtime(fd)}))
 elif phase in ("write", "write-full"):
     data, initial_size = (full_payload, 5123) if phase == "write-full" else (payload, 0)
     with open(alias, "r+b", buffering=0) as stream:
@@ -56,13 +68,9 @@ elif phase == "grow":
         os.fsync(stream.fileno())
 elif phase == "set-mtime":
     with open(alias, "rb") as stream:
-        fd = stream.fileno()
-        before = os.fstat(fd)
-        assert before.st_mtime_ns != mtime_ns
-        os.utime(fd, ns=(before.st_atime_ns, mtime_ns))
-        os.fsync(fd)
+        set_mtime(stream.fileno())
 else:
-    content_phase = "full-content" if phase in ("timestamp-input", "timestamp") else phase
+    content_phase = "full-content" if phase in ("timestamp-input", "timestamp", "copy-timestamp") else phase
     expected, sectors, allocated = {
         "empty": (b"", 0, 0),
         "content": (payload, 8, 1),
@@ -107,4 +115,11 @@ else:
         with open(os.path.join(os.path.dirname(os.environ["IMG"]), "timestamp-input.json")) as stream:
             before = json.load(stream)
         assert report == dict(before, mtime_ns=mtime_ns), (report, before)
+    if phase == "copy-timestamp":
+        stem, _ = os.path.splitext(os.environ["IMG"])
+        with open(f"{stem}-before.json") as stream:
+            before = json.load(stream)
+        assert (exact.st_atime_ns, exact.st_mtime_ns) == (before["atime_ns"], mtime_ns)
+        assert (through_alias.st_atime_ns, through_alias.st_mtime_ns) == (exact.st_atime_ns, exact.st_mtime_ns)
+        report.update(atime_preserved=True, mtime_ns=exact.st_mtime_ns)
     print(json.dumps(report, sort_keys=True))

@@ -220,11 +220,29 @@ fn strict_casefold_grown_content_checkpoint() {
     println!("inode={ino} bytes={size} tail=1027 sectors=16 staged_blocks={expected:?} source writes=0 flushes=0");
 }
 
+const STRICT_COPY_MTIME: (i64, u32) = (1_700_000_123, 456_789_100);
+
+fn strict_copy_mtime_plan(fs: &Filesystem, handle: InodeRef, raw: &[u8]) -> Vec<u8> {
+    let (seconds, nanos) = STRICT_COPY_MTIME;
+    let updated = fs
+        .plan_utimens(handle, [(0, crate::fs::UTIME_OMIT), (seconds, nanos)])
+        .unwrap()
+        .unwrap();
+    assert_ne!(raw[0x10..0x14], updated[0x10..0x14]);
+    assert_eq!(&updated[0x10..0x14], &(seconds as i32).to_le_bytes());
+    assert_eq!(&updated[0x88..0x8c], &(nanos << 2).to_le_bytes());
+    // Permit changes only to mtime, ctime, and the inode checksum.
+    for (offset, (old, new)) in raw.iter().zip(&updated).enumerate() {
+        if !matches!(offset, 0x0c..=0x13 | 0x7c..=0x7d | 0x82..=0x8b) {
+            assert_eq!(old, new, "unexpected inode byte change at {offset:#x}");
+        }
+    }
+    updated
+}
+
 #[test]
 fn strict_casefold_content_mtime_checkpoint() {
-    const SECONDS: i64 = 1_700_000_123;
-    const NANOS: u32 = 456_789_100;
-
+    let (seconds, nanos) = STRICT_COPY_MTIME;
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
         .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the verified full-content image");
     let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
@@ -244,24 +262,12 @@ fn strict_casefold_content_mtime_checkpoint() {
     let omit = crate::fs::UTIME_OMIT;
     dev.writable.store(true, Ordering::SeqCst);
     assert!(matches!(
-        fs.apply_utimens_ino(handle, 0, omit, SECONDS, NANOS),
+        fs.apply_utimens_ino(handle, 0, omit, seconds, nanos),
         Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
     ));
     dev.writable.store(false, Ordering::SeqCst);
 
-    let updated = fs
-        .plan_utimens(handle, [(0, omit), (SECONDS, NANOS)])
-        .unwrap()
-        .unwrap();
-    assert_ne!(raw[0x10..0x14], updated[0x10..0x14]);
-    assert_eq!(&updated[0x10..0x14], &(SECONDS as i32).to_le_bytes());
-    assert_eq!(&updated[0x88..0x8c], &(NANOS << 2).to_le_bytes());
-    // Permit changes only to mtime, ctime, and the inode checksum.
-    for (offset, (old, new)) in raw.iter().zip(&updated).enumerate() {
-        if !matches!(offset, 0x0c..=0x13 | 0x7c..=0x7d | 0x82..=0x8b) {
-            assert_eq!(old, new, "unexpected inode byte change at {offset:#x}");
-        }
-    }
+    let updated = strict_copy_mtime_plan(&fs, handle, &raw);
     let mut buf = BlockBuffer::new(fs.sb.block_size());
     fs.buffer_write_inode(&mut buf, ino, &updated).unwrap();
     let (inode_block, offset) = bgd::locate_inode(&fs.sb, &fs.groups, ino).unwrap();
@@ -281,20 +287,31 @@ fn strict_casefold_content_mtime_checkpoint() {
     );
     assert_eq!(dev.counts()[1..3], [0, 0]);
     assert!(dev.bytes() == original);
-    println!("inode={ino} mtime={SECONDS}.{NANOS:09} only inode-table block {inode_block} source writes=0 flushes=0");
+    println!("inode={ino} mtime={seconds}.{nanos:09} only inode-table block {inode_block} source writes=0 flushes=0");
+}
+
+enum CheckedCopyStep {
+    Resize,
+    Write,
+    ModificationTime,
 }
 
 #[test]
 fn strict_casefold_create_then_grow_checked() {
-    strict_casefold_checked_copy(false);
+    strict_casefold_checked_copy(CheckedCopyStep::Resize);
 }
 
 #[test]
 fn strict_casefold_create_grow_write_checked() {
-    strict_casefold_checked_copy(true);
+    strict_casefold_checked_copy(CheckedCopyStep::Write);
 }
 
-fn strict_casefold_checked_copy(write_payload: bool) {
+#[test]
+fn strict_casefold_create_grow_write_mtime_checked() {
+    strict_casefold_checked_copy(CheckedCopyStep::ModificationTime);
+}
+
+fn strict_casefold_checked_copy(step: CheckedCopyStep) {
     use crate::jbd2::read_checked_recovery_superblock;
     use crate::journal_writer::JournalWriter;
     use std::io::Write;
@@ -302,10 +319,13 @@ fn strict_casefold_checked_copy(write_payload: bool) {
     const NAME: &[u8] = b"Copy-Probe.bin";
     const ALIAS: &[u8] = b"copy-probe.bin";
     const SIZE: u64 = 5123;
+    let write_payload = !matches!(step, CheckedCopyStep::Resize);
+    let set_mtime = matches!(step, CheckedCopyStep::ModificationTime);
     let payload: Vec<_> = (0..SIZE).map(|i| ((i * 29 + 7) % 256) as u8).collect();
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
         .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
     let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let output = std::path::Path::new(&output);
     let original = std::fs::read(&fixture).unwrap();
     let dev = strict_content_device(&original, false);
     let mut fs = Filesystem::mount_lazy(dev.clone()).unwrap();
@@ -354,6 +374,7 @@ fn strict_casefold_checked_copy(write_payload: bool) {
             .holding_needs_recovery(),
     ));
 
+    let mut atime_before = None;
     let child_ref = {
         let mut context = fs.chmod_operation().unwrap();
         let before_create = context.operation.stamp().unwrap();
@@ -413,7 +434,7 @@ fn strict_casefold_checked_copy(write_payload: bool) {
             ));
             assert_eq!(dev.counts()[2] - counts[2], 4);
 
-            let (written, _) = fs.live_inode(child).unwrap();
+            let (written, raw_written) = fs.live_inode(child).unwrap();
             assert_eq!(
                 (written.size, written.blocks, written.links_count),
                 (SIZE, 16, 1)
@@ -428,6 +449,25 @@ fn strict_casefold_checked_copy(write_payload: bool) {
             let updated = Superblock::read(dev.as_ref()).unwrap();
             assert_eq!(updated.free_blocks_count + 2, sb.free_blocks_count);
             assert_eq!(updated.free_inodes_count, sb.free_inodes_count);
+
+            if set_mtime {
+                let before_mtime = context.operation.stamp().unwrap();
+                let counts = dev.counts();
+                let attr = strict_copy_mtime_plan(&fs, child, &raw_written);
+                assert_eq!(dev.counts()[1..3], counts[1..3]);
+                fs.check_chmod_context(&context).unwrap();
+                fs.commit_metadata_in(&mut context, child.ino, &attr)
+                    .unwrap();
+                assert!(matches!(
+                    context.operation.check(before_mtime),
+                    Err(Error::Stale)
+                ));
+                assert_eq!(dev.counts()[1] - counts[1], 7);
+                assert_eq!(dev.counts()[2] - counts[2], 4);
+                assert_eq!(fs.live_inode(child).unwrap().1, attr);
+
+                atime_before = Some((written.atime, written.atime_nsec));
+            }
         }
         for name in [ALIAS, NAME] {
             let entry = fs.lookup_entry_at(parent, name).unwrap();
@@ -445,10 +485,24 @@ fn strict_casefold_checked_copy(write_payload: bool) {
         ));
         assert_eq!(dev.counts()[1..3], counts[1..3]);
     }
-    let (operations, sectors, name, label) = if write_payload {
-        (3, 16, "driver-copy-content.img", "create, grow and write")
-    } else {
-        (2, 0, "driver-create-grown.img", "create and grow")
+    if set_mtime {
+        let counts = dev.counts();
+        let (seconds, nanos) = STRICT_COPY_MTIME;
+        assert!(casefold_refusal(
+            fs.apply_utimens_ino(child_ref, 0, crate::fs::UTIME_OMIT, seconds, nanos)
+                .unwrap_err()
+        ));
+        assert_eq!(dev.counts()[1..3], counts[1..3]);
+    }
+    let (operations, sectors, name, label) = match step {
+        CheckedCopyStep::Resize => (2, 0, "driver-create-grown.img", "create and grow"),
+        CheckedCopyStep::Write => (3, 16, "driver-copy-content.img", "create, grow and write"),
+        CheckedCopyStep::ModificationTime => (
+            4,
+            16,
+            "driver-copy-timestamp.img",
+            "create, grow, write and set modification time",
+        ),
     };
     let live_journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
     assert_eq!(
@@ -475,7 +529,17 @@ fn strict_casefold_checked_copy(write_payload: bool) {
     assert_eq!(journal.sequence, live_journal.sequence);
     let (child, _) = reopened.live_inode(child_ref).unwrap();
     assert_eq!((child.size, child.blocks), (SIZE, sectors));
-    let mut file = std::fs::File::create_new(std::path::Path::new(&output).join(name)).unwrap();
+    if let Some((seconds, nanos)) = atime_before {
+        assert_eq!((child.mtime, child.mtime_nsec), STRICT_COPY_MTIME);
+        assert_eq!((child.atime, child.atime_nsec), (seconds, nanos));
+        let atime_ns = seconds * 1_000_000_000 + i64::from(nanos);
+        std::fs::write(
+            output.join("driver-copy-timestamp-before.json"),
+            format!("{{\"atime_ns\":{atime_ns}}}\n"),
+        )
+        .unwrap();
+    }
+    let mut file = std::fs::File::create_new(output.join(name)).unwrap();
     file.write_all(&dev.bytes()).unwrap();
     file.sync_all().unwrap();
     assert!(std::fs::read(fixture).unwrap() == original);

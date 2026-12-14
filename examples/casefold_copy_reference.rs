@@ -300,6 +300,7 @@ enum CopyComparison {
     ModificationTime,
     CreateGrow,
     CreateGrowWrite,
+    CreateGrowWriteMtime,
 }
 
 #[cfg(unix)]
@@ -340,6 +341,14 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
             "full-content",
             (2, 1),
         ),
+        CopyComparison::CreateGrowWriteMtime => (
+            "fixture",
+            "copy-timestamp",
+            "create-grow-write-mtime",
+            "copy-timestamp",
+            "copy-timestamp",
+            (2, 1),
+        ),
     };
     let input = dir.join(format!("{input}.img"));
     let before = fs::read(&input).unwrap();
@@ -354,9 +363,14 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
     let reference = dir.join(format!("linux-{result_image}.img"));
     let reference = reference.to_str().unwrap();
     fs::write(reference, &before).unwrap();
+    let write_report = if matches!(step, CopyComparison::CreateGrowWriteMtime) {
+        "linux-copy-timestamp-before"
+    } else {
+        operation
+    };
     save(
         dir,
-        operation,
+        write_report,
         guest_kernel_write(reference, &content_guest(operation)),
     );
 
@@ -398,6 +412,7 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
         CopyComparison::ModificationTime => (Some("driver-timestamp-staged.img"), "Linux and the checkpointed driver agree on modification time and preserve access time and payload"),
         CopyComparison::CreateGrow => (None, "Linux and the checked driver agree on create followed by sparse resize in one session"),
         CopyComparison::CreateGrowWrite => (None, "Linux and the checked driver agree on the 5123-byte payload after create and resize in one session"),
+        CopyComparison::CreateGrowWriteMtime => (None, "Linux and the checked driver agree on the payload and modification time after one copy session"),
     };
     if let Some(name) = staged {
         let image = fs::read(dir.join(name)).unwrap();
@@ -405,6 +420,15 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
     }
     if input.ends_with("fixture.img") {
         writeln!(&mut hashes, "{}  fixture.img", sha256_hex(&before)).unwrap();
+    }
+    if matches!(step, CopyComparison::CreateGrowWriteMtime) {
+        for name in [
+            "linux-copy-timestamp-before.json",
+            "driver-copy-timestamp-before.json",
+        ] {
+            let report = fs::read(dir.join(name)).unwrap();
+            writeln!(&mut hashes, "{}  {name}", sha256_hex(&report)).unwrap();
+        }
     }
     fs::write(dir.join(format!("{label}.sha256")), hashes).unwrap();
     println!("{result}");
@@ -424,6 +448,9 @@ fn main() {
         Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),
         Some("--create-grow") => return compare_copy_step(&dir, CopyComparison::CreateGrow),
         Some("--copy-content") => return compare_copy_step(&dir, CopyComparison::CreateGrowWrite),
+        Some("--copy-timestamp") => {
+            return compare_copy_step(&dir, CopyComparison::CreateGrowWriteMtime)
+        }
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),
