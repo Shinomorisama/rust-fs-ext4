@@ -20,6 +20,7 @@ DRIVE_MASK = 1 << (ord("X") - ord("A"))
 COPY_NAME = "winfsp-checked.bin"
 TRACE_NAME = "winfsp-traced.bin"
 COPY_PAYLOAD = bytes((index * 29 + 7) % 256 for index in range(5123))
+TRACE_MTIME_NS = 1_700_000_123_456_789_100
 CASEFOLD_ARCHIVE_SHA = "23e943bf9b34b026196fa2aeecb4ea6c9e4f2a528b02d424bf39de1dabff9e18"
 CASEFOLD_IMAGE_SHA = "a0dabe3454a67b1ba1fe7bb4f880974a518501cb23f419f34886a4d29a5f8b3e"
 CASEFOLD_FILE_SHA = "7beb5db28751ba43973ea7d20f08dffa3f2bc7d8015c5b9095236f3ca8820562"
@@ -119,12 +120,14 @@ def native_copy(kernel, root, output):
     with TemporaryDirectory(dir=output) as directory:
         source = Path(directory) / "source.bin"
         source.write_bytes(COPY_PAYLOAD)
+        os.utime(source, ns=(TRACE_MTIME_NS, TRACE_MTIME_NS))
         if not kernel.CopyFileW(str(source), str(destination), True):
             raise ctypes.WinError(ctypes.get_last_error())
     with destination.open("r+b") as handle:
         os.fsync(handle.fileno())
     actual = destination.read_bytes()
     require(actual == COPY_PAYLOAD, "CopyFileW read-back differs")
+    require(destination.stat().st_mtime_ns == TRACE_MTIME_NS, "CopyFileW modification time differs")
     (output / TRACE_NAME).write_bytes(actual)
 
 
@@ -141,19 +144,31 @@ def check_copy_trace(output):
     def completed(event, operation):
         return event["op"] == operation and event["status"] == "0x00000000"
 
-    creates = [i for i, event in enumerate(events) if completed(event, "create")]
-    writes = [(i, event) for i, event in enumerate(events) if completed(event, "pwrite")]
-    require(len(creates) == 1 and writes, "The trace lacks a fresh create or data write")
-    covered = bytearray(len(COPY_PAYLOAD))
-    for i, event in writes:
-        first = int(event["offset"])
-        length = int(event["written"])
-        require(creates[0] < i and 0 <= first < first + length <= len(covered),
-                "The trace write range or order differs")
-        covered[first:first + length] = b"\x01" * length
-    require(all(covered), "The trace does not cover the whole copied file")
+    def one(operation):
+        matches = [(i, event) for i, event in enumerate(events) if completed(event, operation)]
+        require(len(matches) == 1, f"Expected one successful {operation} in the trace")
+        return matches[0]
+
+    bound, binding = one("bind_inode")
+    created, _ = one("create")
+    resized, resize = one("truncate_ino")
+    size_set, requested_size = one("set_file_size")
+    written, write = one("pwrite")
+    timed, timestamp = one("utimens_ino")
+    require(bound < created < resized < size_set < written < timed, "The copy callback order differs")
+    identity = (int(binding["inode"]), int(binding["generation"]))
+    require(identity[0] > 0 and identity[1] != 0xFFFFFFFF, "The trace lacks a bound inode generation")
+    require(all((int(event["inode"]), int(event["generation"])) == identity
+                for event in (resize, write, timestamp)), "The copy changed inode identity")
+    size = len(COPY_PAYLOAD)
+    require(int(resize["size"]) == size and int(requested_size["size"]) == size
+            and requested_size["allocation"] == "false", "The trace lacks the expected sparse resize")
+    require(write["abi"] == "inode" and (int(write["offset"]), int(write["written"]),
+            int(write["size"])) == (0, size, size), "The trace lacks the complete inode write")
+    require(int(timestamp["mtime_sec"]) * 1_000_000_000 + int(timestamp["mtime_nsec"]) == TRACE_MTIME_NS,
+            "The trace lacks the expected modification time")
     flushes = [i for i, event in enumerate(events) if completed(event, "flush")
-               and event["scope"] == "file" and i > writes[-1][0]]
+               and event["scope"] == "file" and i > timed]
     finishes = [i for i, event in enumerate(events)
                 if event["op"] == "finish" and event["status"] == "ok"]
     require(flushes and len(finishes) == 1 and flushes[0] < finishes[0],

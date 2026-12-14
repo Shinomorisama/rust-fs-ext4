@@ -27,12 +27,15 @@ report winfsp debugfs -R 'dump /winfsp-checked.bin winfsp.bin' checked.img
 report checker e2fsck -fn checked.img
 "#;
 
-fn verify(dir: &Path) {
+fn verify(dir: &Path, traced: bool) {
     for (name, judge) in [
         ("oracle", Judge::Debugfs),
         ("winfsp", Judge::Debugfs),
         ("checker", Judge::E2fsck),
-    ] {
+    ]
+    .into_iter()
+    .chain(traced.then_some(("traced", Judge::Debugfs)))
+    {
         let status = fs::read_to_string(dir.join(format!("{name}.status"))).unwrap();
         let code = status.trim().parse::<i32>().unwrap();
         let stdout = fs::read_to_string(dir.join(format!("{name}.stdout"))).unwrap();
@@ -43,7 +46,10 @@ fn verify(dir: &Path) {
             "{name}: Linux VM report was not clean"
         );
     }
-    for name in ["oracle", "winfsp"] {
+    for name in ["oracle", "winfsp"]
+        .into_iter()
+        .chain(traced.then_some("traced"))
+    {
         let expected = fs::read(dir.join(format!("expected-{name}.bin"))).unwrap();
         let actual = fs::read(dir.join(format!("{name}.bin"))).unwrap();
         assert!(
@@ -56,11 +62,19 @@ fn verify(dir: &Path) {
 }
 
 fn main() {
+    let traced = std::env::args().nth(1).as_deref() == Some("--trace-copy");
+    let guest = if traced {
+        format!(
+            "{GUEST}\nreport traced debugfs -R 'dump /winfsp-traced.bin traced.bin' checked.img\n"
+        )
+    } else {
+        GUEST.to_owned()
+    };
     assert!(Command::new(VM).arg("up").status().unwrap().success());
     assert!(Command::new(VM)
-        .args(["exec", GUEST])
+        .args(["exec", &guest])
         .status()
         .unwrap()
         .success());
-    verify(Path::new(EVIDENCE));
+    verify(Path::new(EVIDENCE), traced);
 }

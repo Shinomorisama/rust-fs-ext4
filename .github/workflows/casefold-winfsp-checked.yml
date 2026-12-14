@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 25
     env:
       ADAPTER_SHA: 393665e6cf7277422385154deeb8d2e4401dfa93
-      PATCH_SHA: ${{ inputs.trace_copy && '11a8a16fc3f6f2cabeefba845dbfd784ea1c8172ba11bc954f1b86bbd2fc0163' || 'ffbe8674b30cc91fc24aae70d43eecdf61e307be53197e30a4457c852bbfe9ab' }}
+      PATCH_SHA: ${{ inputs.trace_copy && 'b2a0c8ed26770aa66b1513aca38e8d1365ff06d6fc604275f6576e47538cefba' || 'ffbe8674b30cc91fc24aae70d43eecdf61e307be53197e30a4457c852bbfe9ab' }}
       CORE_SHA: f62c1173141ab21f37eec8708682009e2aa6e760
     steps:
       - uses: actions/checkout@v4
@@ -113,6 +113,7 @@ jobs:
           set -euo pipefail
           evidence="$(cygpath -u "$RUNNER_TEMP")/winfsp-checked"
           mkdir -p "$evidence"
+          cp "$(cygpath -u "$RUNNER_TEMP")/checked-adapter.patch" "$evidence/adapter.patch"
           git -C ../rust-fs-ext4 fetch --depth 1 \
             https://github.com/Shinomorisama/rust-fs-ext4.git "$GITHUB_SHA"
           git -C ../rust-fs-ext4 checkout --detach FETCH_HEAD
@@ -162,5 +163,93 @@ jobs:
         with:
           name: ${{ inputs.trace_copy && 'winfsp-checked-trace' || inputs.casefold && 'winfsp-checked-casefold' || 'winfsp-checked-image' }}
           path: ${{ runner.temp }}/winfsp-checked/
+          if-no-files-found: error
+          retention-days: 30
+
+  check-released-copy:
+    needs: checked-image
+    if: github.event_name == 'workflow_dispatch' && inputs.trace_copy && !inputs.casefold
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CHORE_VERSION: "0.11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-checked-trace
+          path: tmp/winfsp-windows
+      - run: scripts/ci-install-chore.sh
+      - run: chore siblings
+      - name: Verify pinned harness
+        run: test "$(git -C ../fs-linux-test-harness rev-parse HEAD)" = 7e0a84291c76fe4c762143f6f6d5787cc11749e7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
+
+      - name: Verify the released image and stage the expected payloads
+        id: prepare-linux
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p tmp/winfsp-cold-linux
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/14789346547/zip" > tmp/winfsp-reference.zip
+          PYTHONPATH=tests/c_smoke python3 - <<'PY'
+          from hashlib import sha256
+          import os
+          from pathlib import Path
+          import shutil
+
+          from winfsp_checked import COPY_NAME, COPY_PAYLOAD, TRACE_NAME, fixture, sha256 as file_sha256
+
+          windows = Path("tmp/winfsp-windows")
+          evidence = Path("tmp/winfsp-cold-linux")
+          assert f"Casefold ext4 {os.environ['GITHUB_SHA']}" in (windows / "source.txt").read_text().splitlines()
+          image = windows / "checked.img"
+          digest = file_sha256(image)
+          assert image.stat().st_size == 64 * 1024 * 1024
+          assert f"Image SHA-256 {digest}" in (windows / "verdict.txt").read_text().splitlines()
+          for filename, tag in [(COPY_NAME, "winfsp"), (TRACE_NAME, "traced")]:
+              assert (windows / filename).read_bytes() == COPY_PAYLOAD
+              (evidence / f"expected-{tag}.bin").write_bytes(COPY_PAYLOAD)
+          reference = Path("tmp/winfsp-reference")
+          reference.mkdir()
+          _, replayed = fixture(Path("tmp/winfsp-reference.zip"), reference)
+          assert len(replayed) == 4096 and sha256(replayed).hexdigest() == "bb2466d99866f7a74a99906cd68adcf888ee431820f39b7612ef3b9a9b7e4b8e"
+          (evidence / "expected-oracle.bin").write_bytes(replayed)
+          shutil.copyfile(image, evidence / "checked.img")
+          shutil.copyfile(windows / "source.txt", evidence / "source.txt")
+          (evidence / "image.sha256").write_text(f"{digest}  {evidence / 'checked.img'}\n")
+          PY
+          chmod a-w tmp/winfsp-cold-linux/checked.img
+
+      - name: Cold-read the released Windows image in Linux
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 scripts/winfsp-cold-linux.rs -o tmp/winfsp-cold-linux-check
+          status=0
+          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/tmp/winfsp-cold-linux-check" --trace-copy \
+            2>&1 | tee tmp/winfsp-cold-linux/session.log || status=$?
+          sha256sum -c tmp/winfsp-cold-linux/image.sha256
+          exit "$status"
+
+      - name: Verify VM shutdown
+        run: |
+          set -euo pipefail
+          status=0
+          chore vm:status > tmp/winfsp-cold-linux/vm-status.log 2>&1 || status=$?
+          cat tmp/winfsp-cold-linux/vm-status.log
+          test "$status" -eq 1
+          grep -Fxq 'vm: rust-fs-ext4 is not running (stopped)' tmp/winfsp-cold-linux/vm-status.log
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.prepare-linux.outcome != 'skipped'
+        with:
+          name: winfsp-checked-trace-linux
+          path: tmp/winfsp-cold-linux/
           if-no-files-found: error
           retention-days: 30

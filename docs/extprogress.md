@@ -12,18 +12,17 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify the guarded entries in the ordinary Windows copy.**
-Recover the exact-source [live write evidence](#live-positional-write-guards-the-file-through-commit)
-from the [compatibility workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/upstream-compat.yml?query=branch%3Acasefold-rw)
-and the [casefold copy workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing live write evidence as the batch. After it
-passes, run the [checked WinFsp copy trace](../.github/workflows/casefold-winfsp-checked.yml)
-on the current source and a disposable ordinary image. Confirm that the
-adapter reaches the live inode resize and write entries and carries the
-same inode and generation through the traced 5,123-byte copy. Require the
-timestamp update, explicit flush and checked release, and verify the
-released image in Linux. Keep the strict casefold write refusal and
-read-only controls. Stop after this one ordinary Windows copy result.
+**Next `do next` · identify the first remaining admission condition for a strict copy.**
+Recover the exact-source [guarded WinFsp comparison](#winfsp-traces-the-guarded-inode-copy)
+from the [checked workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-winfsp-checked.yml?query=branch%3Acasefold-rw).
+Resolve any failed or missing Windows or cold Linux copy evidence as the
+batch. After it passes, compare the now-exercised copy entries with the
+[write conditions](#conditions-still-required-before-enabling-writes).
+Trace the reachable operations for the strict 4 KiB linear fixture and
+record the first missing admission check with an executed refusal control.
+Use the current private ownership and journal checks where they apply.
+Keep the public casefold write refusal. Stop after identifying that one
+condition and the exact code and evidence needed to resolve it.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -50,7 +49,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | **Active.** Linux verified the full private copy across separate guards and the live sparse-resize entry. The live Rust and C positional write passed locally, with its Linux checks pending at push. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Explicit guarded flush and checked release passed on the disposable copy. The injected flush failure prevented release and kept the recovery marker. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** Ordinary copy, flush and release passed, and the native Windows trace identified the sparse resize before the first write. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary Windows trace identified sparse resize before the first write. The refreshed trace requires generation-bound callbacks and cold Linux verification. Its exact-source runs are pending at push. Writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -178,6 +177,24 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### WinFsp traces the guarded inode copy
+
+The [checked Windows workflow](../.github/workflows/casefold-winfsp-checked.yml)
+still uses adapter `393665e`. The ordinary trace patch binds the destination's
+inode and generation at create and uses the inode C entries for resize,
+write and modification time. The trace requires that identity through the
+5,123-byte sparse resize, complete write and fixed timestamp, followed by
+explicit flush and checked release. The test adapter patch is applied to
+the runner checkout and archived with its digest. Its SHA-256 is
+`b2a0c8ed26770aa66b1513aca38e8d1365ff06d6fc604275f6576e47538cefba`.
+
+The same run passes the exact released image to the pinned Linux VM. It
+checks the replayed reference, exclusive-create control and traced copy
+payloads and requires a clean non-repairing filesystem check. The strict
+refusal and read-only mode retains its existing patch and image. Exact-source
+results are pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-guarded-copy/`.
+
 ### Live positional write guards the file through commit
 
 The stale-handle regression reproduced one write and one flush before the
@@ -193,8 +210,11 @@ resize. They check two data blocks, original inode generation, full
 readback and clean release. The [compatibility workflow](../.github/workflows/upstream-compat.yml)
 checks the C write and retained 2 MiB and 12 MiB journal controls with
 e2fsprogs in the guest. The [strict copy workflow](../.github/workflows/casefold-copy-reference.yml)
-reruns the casefold refusal and private copy controls. Exact-source VM
-runs are pending at push. Local evidence is under
+reruns the casefold refusal and private copy controls. The
+[compatibility VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49231788847),
+[strict copy VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49231788954)
+and [Stage 0](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49231788930)
+passed on `4730808`. Local evidence is under
 `casefold-evidence/checked-recovery-admission/live-inode-write/`.
 
 ### Live sparse resize validates the inode before writing
