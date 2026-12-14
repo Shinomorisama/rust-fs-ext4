@@ -284,6 +284,150 @@ fn strict_casefold_content_mtime_checkpoint() {
     println!("inode={ino} mtime={SECONDS}.{NANOS:09} only inode-table block {inode_block} source writes=0 flushes=0");
 }
 
+#[test]
+fn strict_casefold_create_then_grow_checked() {
+    use crate::jbd2::read_checked_recovery_superblock;
+    use crate::journal_writer::JournalWriter;
+    use std::io::Write;
+
+    const NAME: &[u8] = b"Copy-Probe.bin";
+    const ALIAS: &[u8] = b"copy-probe.bin";
+    const SIZE: u64 = 5123;
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
+    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let original = std::fs::read(&fixture).unwrap();
+    let dev = strict_content_device(&original, false);
+    let mut fs = Filesystem::mount_lazy(dev.clone()).unwrap();
+    assert!(fs.sb.is_clean() && fs.csum.enabled);
+    assert_eq!(
+        (
+            fs.sb.block_size(),
+            fs.sb.desc_size,
+            fs.sb.block_group_count()
+        ),
+        (4096, 64, 1)
+    );
+    assert_eq!(
+        fs.sb.casefold_encoding().unwrap(),
+        Some(crate::superblock::CasefoldEncoding::Utf8_12_1 { strict: true })
+    );
+    let before = read_checked_recovery_superblock(&fs).unwrap().unwrap();
+    assert!(before.is_clean() && before.uses_csum_v3() && before.uses_64bit());
+    assert_eq!(fs.sb.last_orphan, 0);
+    let parent = fs.lookup_path_bytes(b"/fold_small").unwrap();
+    let parent_inode = fs.read_inode_verified(parent).unwrap().0;
+    let parent_ref = InodeRef::new(parent, parent_inode.generation);
+    assert!(fs
+        .linear_create_data_block(&parent_inode)
+        .unwrap()
+        .is_some());
+    assert!(matches!(
+        fs.lookup_entry_at(parent, ALIAS),
+        Err(Error::NotFound)
+    ));
+    dev.writable.store(true, Ordering::SeqCst);
+    let casefold_refusal = |error| matches!(error, Error::UnsupportedIncompat(bits) if bits == features::Incompat::CASEFOLD.bits());
+    assert!(casefold_refusal(
+        fs.apply_create_at(parent_ref, NAME, 0o644).unwrap_err()
+    ));
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+
+    // Set up the live journal on the fixture copy. Production admission stays gated.
+    fs.managed_recovery = true;
+    fs.mark_not_clean_once().unwrap();
+    fs.set_recovery_marker(true).unwrap();
+    fs.journal = Some(Mutex::new(
+        JournalWriter::open(&fs)
+            .unwrap()
+            .unwrap()
+            .holding_needs_recovery(),
+    ));
+
+    let child_ref = {
+        let mut context = fs.chmod_operation().unwrap();
+        let before_create = context.operation.stamp().unwrap();
+        let plan = fs.plan_create_at(parent_ref, NAME, 0o644).unwrap();
+        assert!(plan.linear_entry.is_some());
+        let planned = fs.buffered_inode_verified(&plan.buf, plan.ino).unwrap().0;
+        let child = InodeRef::new(plan.ino, planned.generation);
+        assert_eq!(fs.commit_create_in(&mut context, plan).unwrap(), child.ino);
+        assert!(matches!(
+            context.operation.check(before_create),
+            Err(Error::Stale)
+        ));
+        let (inode, raw) = fs.live_inode(child).unwrap();
+        assert!(inode.is_file() && inode.has_extents() && !inode.has_inline_data());
+        assert_eq!((inode.size, inode.blocks, inode.links_count), (0, 0, 1));
+        assert!(matches!(
+            fs.try_enter_operation(),
+            Err(Error::Unsupported("filesystem operation already active"))
+        ));
+        let after_create = dev.counts();
+        assert!(matches!(
+            fs.plan_create_at(parent_ref, ALIAS, 0o644),
+            Err(Error::AlreadyExists)
+        ));
+        assert_eq!(dev.counts()[1..3], after_create[1..3]);
+
+        let before_resize = context.operation.stamp().unwrap();
+        let resized = fs
+            .build_sparse_grow_inode(child.ino, &inode, raw, SIZE)
+            .unwrap();
+        fs.check_chmod_context(&context).unwrap();
+        fs.commit_metadata_in(&mut context, child.ino, &resized)
+            .unwrap();
+        assert!(matches!(
+            context.operation.check(before_resize),
+            Err(Error::Stale)
+        ));
+        assert_eq!(dev.counts()[1] - after_create[1], 7);
+        assert_eq!(dev.counts()[2] - after_create[2], 4);
+        let (after, _) = fs.live_inode(child).unwrap();
+        assert_eq!((after.size, after.blocks, after.links_count), (SIZE, 0, 1));
+        assert_eq!(after.block, inode.block);
+        for name in [ALIAS, NAME] {
+            let entry = fs.lookup_entry_at(parent, name).unwrap();
+            assert_eq!((entry.inode, entry.name.as_slice()), (child.ino, NAME));
+        }
+        child
+    };
+    assert!(casefold_refusal(
+        fs.apply_truncate_ino(child_ref, SIZE + 1).unwrap_err()
+    ));
+    let live_journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
+    assert_eq!(
+        (live_journal.sequence, live_journal.start),
+        (before.sequence.wrapping_add(2), 0)
+    );
+    assert_ne!(
+        Superblock::read(dev.as_ref()).unwrap().feature_incompat
+            & features::Incompat::RECOVER.bits(),
+        0
+    );
+    fs.finish().unwrap();
+
+    dev.writable.store(false, Ordering::SeqCst);
+    let reopened = Filesystem::mount_lazy(dev.clone()).unwrap();
+    let journal = read_checked_recovery_superblock(&reopened)
+        .unwrap()
+        .unwrap();
+    assert!(reopened.sb.is_clean() && journal.is_clean());
+    assert_eq!(
+        reopened.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    assert_eq!(journal.sequence, live_journal.sequence);
+    assert_eq!(reopened.live_inode(child_ref).unwrap().0.size, SIZE);
+    let mut file =
+        std::fs::File::create_new(std::path::Path::new(&output).join("driver-create-grown.img"))
+            .unwrap();
+    file.write_all(&dev.bytes()).unwrap();
+    file.sync_all().unwrap();
+    assert!(std::fs::read(fixture).unwrap() == original);
+    println!("create and grow inode={} generation={} size={SIZE} sectors=0 journal sequence {} -> {} cursor {}", child_ref.ino, reopened.live_inode(child_ref).unwrap().0.generation, before.sequence, journal.sequence, journal.start);
+}
+
 fn plan_strict_content_grow(
     fs: &Filesystem,
     original: &[u8],

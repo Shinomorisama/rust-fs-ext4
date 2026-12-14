@@ -12,19 +12,19 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · connect create and resize in one private checked session.**
-Recover the exact-source [modification-time comparison](#windows-copy-modification-time-preserves-the-file)
+**Next `do next` · add the complete write to the private checked session.**
+Recover the exact-source [joined create-and-resize comparison](#create-and-resize-share-one-checked-session)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing timestamp evidence as the batch. After it
-passes, start with the strict small linear parent and use the private
-checked operation machinery to create `Copy-Probe.bin` and grow the
-same live inode to **5,123 bytes** without allocating data blocks. Keep
-one image and one mounted session across both operations. Require inode
-number and generation from create to carry into resize, and keep the
-guard held through each durable commit and publication. Check alias
-identity, exact spelling, duplicate refusal and a clean Linux readback.
-Keep the prior controls and public casefold write refusal. Stop after
-this create-and-resize result. The joined payload write comes later.
+Resolve any failed or missing create-and-resize evidence as the batch.
+After it passes, use the same live inode from create and sparse resize to
+write the traced **5,123-byte payload at offset zero**. Keep the operation
+guard across planning, durable commit and publication. Verify all bytes
+including the **1,027-byte tail**, exactly two allocated data blocks, no
+additional inode allocation, and the original spelling via a cold Linux
+read through the alias. Compare against Linux starting from the same
+pre-create fixture. Keep the prior controls and public casefold write
+refusal. Stop after the joined write result. Adding the timestamp update
+to that session comes later.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -44,11 +44,11 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 
 | Stage | Purpose | Current evidence and remaining work |
 |---|---|---|
-| 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize and full 5,123-byte content write are verified. |
+| 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** Linux verified the private sparse resize and full two-block write. The private modification-time update passed locally and its Linux comparison is pending at push. Live ownership, serialization and other namespace operations need qualification. |
+| 4 | Create and change files and directories | **Active.** Linux verified the isolated resize, two-block write and timestamp update. Guarded create and resize on one live inode passed locally. The joined Linux comparison is pending at push. Joined payload write, broader ownership and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | **Active.** Ordinary copy, flush and release passed, and the native Windows trace identified the sparse resize before the first write. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
@@ -179,6 +179,29 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Create and resize share one checked session
+
+The private test starts with the populated strict linear directory and a
+disposable image. It attaches the checked journal to the test mount and
+uses one mount operation for create and sparse resize. The existing create
+commit validates the directory entry and allocation. The resize uses the
+same inode number and generation with the ordinary sparse-grow builder and
+guarded metadata commit. A second operation is refused while the guard is
+held, and an exclusive create using the alias returns `AlreadyExists`
+without writes. Public create and truncate still refuse the volume.
+
+The resize leaves **5,123 zero bytes** and **zero allocated data blocks**.
+Each transaction advances the journal sequence, and the recovery marker
+persists between commits. `finish` releases the image with a clean journal.
+The local input was the verified pre-create image with SHA-256
+`a0dabe3454a67b1ba1fe7bb4f880974a518501cb23f419f34886a4d29a5f8b3e`.
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+starts Linux and the driver from a fresh common fixture and compares the
+released images. It requires cold alias-first reads, the exact stored name,
+one allocated inode, unchanged free block counts and two clean checker
+reports. The exact-source comparison is pending at push. Local evidence is
+under `casefold-evidence/checked-recovery-admission/strict-casefold-checked-create-grow/`.
+
 ### Windows copy modification time preserves the file
 
 The [ordinary Windows copy trace](#the-ordinary-windows-copy-has-a-callback-trace)
@@ -196,7 +219,12 @@ The [focused workflow](../.github/workflows/casefold-copy-reference.yml) uses
 one verified full-content image for the driver and Linux timestamp changes.
 It requires matching cold reads of access and modification time, the full
 payload, unchanged counts and alias identity, and two clean checker reports.
-The exact-source Linux comparison is pending at push. Local evidence is under
+The [exact-source comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49195119241)
+passed on `143570f`. The verified
+[archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49195119241/artifacts/16710232314)
+has SHA-256 `530294afe54e9fca0ffafc74038b2eb6c9afabe13454be95f5b77610f1f07536`.
+During the Linux update, `i_version` advanced by one. The private driver
+preserved the counter. Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-casefold-mtime/`.
 
 ### The full Windows payload fits the grown file

@@ -149,7 +149,7 @@ fn content_reference(dir: &Path) {
         include_str!("../tests/casefold_fixture_guest.py")
     );
     save(dir, "populate", guest_kernel_write(base, &populate));
-    fs::rename(base, empty).unwrap();
+    fs::copy(base, empty).unwrap();
     save(
         dir,
         "create-empty",
@@ -298,27 +298,38 @@ enum CopyComparison {
     SparseGrow,
     FullWrite,
     ModificationTime,
+    CreateGrow,
 }
 
 #[cfg(unix)]
 fn compare_copy_step(dir: &Path, step: CopyComparison) {
     use std::fmt::Write as _;
 
-    let (input, label, operation, readback, allocated) = match step {
-        CopyComparison::SparseGrow => ("empty", "sparse-grow", "grow", "grown", 0),
+    let (input, label, operation, result_image, readback, allocated) = match step {
+        CopyComparison::SparseGrow => ("empty", "sparse-grow", "grow", "grown", "grown", (0, 0)),
         CopyComparison::FullWrite => (
             "driver-grown",
             "full-content",
             "write-full",
             "full-content",
-            2,
+            "full-content",
+            (2, 0),
         ),
         CopyComparison::ModificationTime => (
             "driver-full-content",
             "timestamp",
             "set-mtime",
             "timestamp",
-            0,
+            "timestamp",
+            (0, 0),
+        ),
+        CopyComparison::CreateGrow => (
+            "fixture",
+            "create-grow",
+            "create-grow",
+            "create-grown",
+            "grown",
+            (0, 1),
         ),
     };
     let input = dir.join(format!("{input}.img"));
@@ -331,7 +342,7 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
             guest_kernel_read(input.to_str().unwrap(), &content_guest("timestamp-input")),
         );
     }
-    let reference = dir.join(format!("linux-{readback}.img"));
+    let reference = dir.join(format!("linux-{result_image}.img"));
     let reference = reference.to_str().unwrap();
     fs::write(reference, &before).unwrap();
     save(
@@ -341,7 +352,10 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
     );
 
     let mut hashes = String::new();
-    for phase in [format!("linux-{readback}"), format!("driver-{readback}")] {
+    for phase in [
+        format!("linux-{result_image}"),
+        format!("driver-{result_image}"),
+    ] {
         let name = format!("{phase}.img");
         let path = dir.join(&name);
         let image = path.to_str().unwrap();
@@ -355,25 +369,32 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
             check_reference_image(image, dir, &phase);
         assert_eq!(
             (blocks, inodes),
-            (sb.free_blocks_count - allocated, sb.free_inodes_count)
+            (
+                sb.free_blocks_count - allocated.0,
+                sb.free_inodes_count - allocated.1
+            )
         );
         assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
         assert!(fs::read(image).unwrap() == finished);
         writeln!(&mut hashes, "{}  {name}", sha256_hex(&finished)).unwrap();
     }
     assert_eq!(
-        fs::read(dir.join(format!("linux-{readback}.json"))).unwrap(),
-        fs::read(dir.join(format!("driver-{readback}.json"))).unwrap()
+        fs::read(dir.join(format!("linux-{result_image}.json"))).unwrap(),
+        fs::read(dir.join(format!("driver-{result_image}.json"))).unwrap()
     );
     assert!(fs::read(&input).unwrap() == before);
     let (staged, result) = match step {
         CopyComparison::SparseGrow => (None, "Linux and the staged sparse grow agree on all 5123 bytes and zero allocated sectors"),
         CopyComparison::FullWrite => (Some("driver-full-staged.img"), "Linux and the checkpointed driver agree on all 5123 payload bytes and two allocated blocks"),
         CopyComparison::ModificationTime => (Some("driver-timestamp-staged.img"), "Linux and the checkpointed driver agree on modification time and preserve access time and payload"),
+        CopyComparison::CreateGrow => (None, "Linux and the checked driver agree on create followed by sparse resize in one session"),
     };
     if let Some(name) = staged {
         let image = fs::read(dir.join(name)).unwrap();
         writeln!(&mut hashes, "{}  {name}", sha256_hex(&image)).unwrap();
+    }
+    if matches!(step, CopyComparison::CreateGrow) {
+        writeln!(&mut hashes, "{}  fixture.img", sha256_hex(&before)).unwrap();
     }
     fs::write(dir.join(format!("{label}.sha256")), hashes).unwrap();
     println!("{result}");
@@ -391,6 +412,7 @@ fn main() {
         Some("--sparse-grow") => return compare_copy_step(&dir, CopyComparison::SparseGrow),
         Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),
         Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),
+        Some("--create-grow") => return compare_copy_step(&dir, CopyComparison::CreateGrow),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),
