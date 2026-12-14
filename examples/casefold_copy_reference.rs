@@ -435,6 +435,52 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
 }
 
 #[cfg(unix)]
+fn compare_copy_release(dir: &Path) {
+    use std::fmt::Write as _;
+
+    let input = fs::read(dir.join("fixture.img")).unwrap();
+    let sb = Superblock::parse(input[1024..2048].to_vec()).unwrap();
+    let path = dir.join("driver-copy-flushed.img");
+    let image = path.to_str().unwrap();
+    let released = fs::read(&path).unwrap();
+    save(
+        dir,
+        "driver-copy-flushed",
+        guest_kernel_read(image, &content_guest("copy-timestamp")),
+    );
+    assert_eq!(
+        fs::read(dir.join("driver-copy-flushed.json")).unwrap(),
+        fs::read(dir.join("linux-copy-timestamp.json")).unwrap()
+    );
+    let (blocks, inodes, group_blocks, group_inodes) =
+        check_reference_image(image, dir, "driver-copy-flushed");
+    assert_eq!(
+        (blocks, inodes),
+        (sb.free_blocks_count - 2, sb.free_inodes_count - 1)
+    );
+    assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
+    assert!(fs::read(&path).unwrap() == released);
+
+    let mut hashes = String::new();
+    writeln!(
+        &mut hashes,
+        "{}  driver-copy-flushed.img",
+        sha256_hex(&released)
+    )
+    .unwrap();
+    for name in [
+        "driver-copy-flush-failed.img",
+        "driver-copy-flush-failed-before.json",
+        "driver-copy-flushed-before.json",
+    ] {
+        let bytes = fs::read(dir.join(name)).unwrap();
+        writeln!(&mut hashes, "{}  {name}", sha256_hex(&bytes)).unwrap();
+    }
+    fs::write(dir.join("copy-release.sha256"), hashes).unwrap();
+    println!("Linux verifies the copied file after explicit checked flush and release");
+}
+
+#[cfg(unix)]
 fn main() {
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let mode = std::env::args().nth(1);
@@ -451,6 +497,7 @@ fn main() {
         Some("--copy-timestamp") => {
             return compare_copy_step(&dir, CopyComparison::CreateGrowWriteMtime)
         }
+        Some("--copy-release") => return compare_copy_release(&dir),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),

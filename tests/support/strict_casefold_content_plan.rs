@@ -294,6 +294,7 @@ enum CheckedCopyStep {
     Resize,
     Write,
     ModificationTime,
+    FlushAndRelease { fail_flush: bool },
 }
 
 #[test]
@@ -311,6 +312,12 @@ fn strict_casefold_create_grow_write_mtime_checked() {
     strict_casefold_checked_copy(CheckedCopyStep::ModificationTime);
 }
 
+#[test]
+fn strict_casefold_copy_flush_and_release_checked() {
+    strict_casefold_checked_copy(CheckedCopyStep::FlushAndRelease { fail_flush: false });
+    strict_casefold_checked_copy(CheckedCopyStep::FlushAndRelease { fail_flush: true });
+}
+
 fn strict_casefold_checked_copy(step: CheckedCopyStep) {
     use crate::jbd2::read_checked_recovery_superblock;
     use crate::journal_writer::JournalWriter;
@@ -320,7 +327,11 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
     const ALIAS: &[u8] = b"copy-probe.bin";
     const SIZE: u64 = 5123;
     let write_payload = !matches!(step, CheckedCopyStep::Resize);
-    let set_mtime = matches!(step, CheckedCopyStep::ModificationTime);
+    let set_mtime = matches!(
+        step,
+        CheckedCopyStep::ModificationTime | CheckedCopyStep::FlushAndRelease { .. }
+    );
+    let failed_flush = matches!(step, CheckedCopyStep::FlushAndRelease { fail_flush: true });
     let payload: Vec<_> = (0..SIZE).map(|i| ((i * 29 + 7) % 256) as u8).collect();
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
         .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
@@ -495,13 +506,22 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
         assert_eq!(dev.counts()[1..3], counts[1..3]);
     }
     let (operations, sectors, name, label) = match step {
-        CheckedCopyStep::Resize => (2, 0, "driver-create-grown.img", "create and grow"),
-        CheckedCopyStep::Write => (3, 16, "driver-copy-content.img", "create, grow and write"),
+        CheckedCopyStep::Resize => (2, 0, "driver-create-grown", "create and grow"),
+        CheckedCopyStep::Write => (3, 16, "driver-copy-content", "create, grow and write"),
         CheckedCopyStep::ModificationTime => (
             4,
             16,
-            "driver-copy-timestamp.img",
+            "driver-copy-timestamp",
             "create, grow, write and set modification time",
+        ),
+        CheckedCopyStep::FlushAndRelease { fail_flush: false } => {
+            (4, 16, "driver-copy-flushed", "flush and finish")
+        }
+        CheckedCopyStep::FlushAndRelease { fail_flush: true } => (
+            4,
+            16,
+            "driver-copy-flush-failed",
+            "flush failure and refused finish",
         ),
     };
     let live_journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
@@ -514,17 +534,67 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             & features::Incompat::RECOVER.bits(),
         0
     );
-    fs.finish().unwrap();
+    if matches!(step, CheckedCopyStep::FlushAndRelease { .. }) {
+        let counts = dev.counts();
+        let bytes = dev.bytes();
+        if failed_flush {
+            dev.fail_flush.store(counts[2] + 1, Ordering::SeqCst);
+        }
+        let mut context = fs.chmod_operation().unwrap();
+        let flush = context.effect(|| fs.flush());
+        if failed_flush {
+            assert!(
+                matches!(flush, Err(Error::Io(error)) if error.to_string() == "injected flush failure")
+            );
+            assert_eq!(context.operation.status().health, Health::Faulted);
+            assert!(fs.operation_failed.load(Ordering::SeqCst));
+        } else {
+            flush.unwrap();
+            assert_eq!(context.operation.status().health, Health::Healthy);
+        }
+        assert_eq!(dev.counts()[1..3], [counts[1], counts[2] + 1]);
+        assert!(dev.bytes() == bytes);
+        let after_flush = read_checked_recovery_superblock(&fs).unwrap().unwrap();
+        assert_eq!(
+            (after_flush.sequence, after_flush.start),
+            (live_journal.sequence, 0)
+        );
+        assert_ne!(
+            Superblock::read(dev.as_ref()).unwrap().feature_incompat
+                & features::Incompat::RECOVER.bits(),
+            0
+        );
+        drop(context);
+
+        let counts = dev.counts();
+        let release = fs.finish();
+        if failed_flush {
+            assert!(matches!(
+                release,
+                Err(Error::Corrupt(
+                    "private operation failed; reopen for recovery"
+                ))
+            ));
+            assert_eq!(dev.counts()[1..3], counts[1..3]);
+            assert!(dev.bytes() == bytes);
+        } else {
+            release.unwrap();
+            assert_eq!(dev.counts()[1..3], [counts[1] + 2, counts[2] + 3]);
+        }
+    } else {
+        fs.finish().unwrap();
+    }
 
     dev.writable.store(false, Ordering::SeqCst);
     let reopened = Filesystem::mount_lazy(dev.clone()).unwrap();
     let journal = read_checked_recovery_superblock(&reopened)
         .unwrap()
         .unwrap();
-    assert!(reopened.sb.is_clean() && journal.is_clean());
+    assert!(journal.is_clean());
+    assert_eq!(reopened.sb.is_clean(), !failed_flush);
     assert_eq!(
-        reopened.sb.feature_incompat & features::Incompat::RECOVER.bits(),
-        0
+        reopened.sb.feature_incompat & features::Incompat::RECOVER.bits() != 0,
+        failed_flush
     );
     assert_eq!(journal.sequence, live_journal.sequence);
     let (child, _) = reopened.live_inode(child_ref).unwrap();
@@ -534,12 +604,12 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
         assert_eq!((child.atime, child.atime_nsec), (seconds, nanos));
         let atime_ns = seconds * 1_000_000_000 + i64::from(nanos);
         std::fs::write(
-            output.join("driver-copy-timestamp-before.json"),
+            output.join(format!("{name}-before.json")),
             format!("{{\"atime_ns\":{atime_ns}}}\n"),
         )
         .unwrap();
     }
-    let mut file = std::fs::File::create_new(output.join(name)).unwrap();
+    let mut file = std::fs::File::create_new(output.join(format!("{name}.img"))).unwrap();
     file.write_all(&dev.bytes()).unwrap();
     file.sync_all().unwrap();
     assert!(std::fs::read(fixture).unwrap() == original);

@@ -12,18 +12,18 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify explicit flush and checked release after the copy.**
-Recover the exact-source [joined modification-time comparison](#the-checked-copy-sets-modification-time-on-the-live-inode)
+**Next `do next` · carry the copy's inode across separate callback guards.**
+Recover the exact-source [flush-and-release comparison](#explicit-flush-and-checked-release-after-the-copy)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing joined timestamp evidence as the batch.
-After it passes, reuse the private copy session for an explicit guarded
-flush followed by checked release. Confirm the flush keeps the recovery
-marker set with an empty journal, and that successful `finish` clears the
-marker. On a separate disposable image, fail the explicit flush and
-require an error and no clean release. Retain the failure image and verify
-the successful release in Linux using the stored name, alias, full
-payload, timestamp and allocation checks. Keep the earlier controls and
-public write refusal. Stop after one flush-and-release result.
+Resolve any failed or missing release evidence as the batch. After it
+passes, exercise the private copy with a fresh mount operation for each
+callback, matching the Windows boundary between create, resize, write and
+timestamp. Carry the created inode number and generation between calls and
+revalidate them under each guard before planning the next commit. Include
+one stale-generation refusal between resize and write and verify that it
+leaves the image untouched. Require the completed copy to match the same
+cold Linux readback after clean release. Keep the previous flush and failure
+controls and the public casefold write refusal. Stop after this one result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,9 +47,9 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** Linux verified create, resize and full write on one live inode. The joined modification-time update passed locally and its Linux comparison is pending at push. Broader ownership and other namespace operations need qualification. |
+| 4 | Create and change files and directories | **Active.** Linux verified joined create, resize, full write and modification time on one live inode. Keeping that identity across separate callbacks and qualifying broader namespace operations remain open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
+| 6 | Recover interruptions and admit writes safely | **Active.** Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Explicit flush and checked release passed locally, including an injected flush failure. Exact-source Linux release comparison is pending at push. |
 | 7 | Deliver Windows and device integration | **Active.** Ordinary copy, flush and release passed, and the native Windows trace identified the sparse resize before the first write. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
 
 ## Route to a working card
@@ -178,6 +178,28 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Explicit flush and checked release after the copy
+
+The private test runs the full 5,123-byte copy on two disposable images of
+the strict linear fixture. After all four journal transactions, an explicit
+guarded flush completes with an empty journal and the recovery marker still
+set. `finish` restores the clean state and clears the recovery marker.
+On the other image, the device fails the explicit flush. The mount operation
+faults, `finish` returns an error before any further writes or flushes, and
+the retained image is byte-identical to its state immediately before the
+failed flush. Its recovery marker stays set and its journal cursor is zero.
+
+The local input was `fixture.img` from the verified joined timestamp
+archive, SHA-256
+`3f478b59a9651707954bbb76bff20543b3fbcbb96a3db44594f4f02fc97c9377`.
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+checks the successful release against the independent Linux copy from the
+same fixture, with cold alias readback, exact name and content, timestamp,
+allocation counts and a non-repairing filesystem check. It retains the
+failed image for inspection. Exact-source Linux confirmation is pending
+at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-casefold-checked-copy-release/`.
+
 ### The checked copy sets modification time on the live inode
 
 The private copy keeps the same inode number and generation through create,
@@ -195,8 +217,12 @@ The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 builds both copies from a fresh common fixture. Each cold read checks its
 own preserved access time and the shared expected modification time, along
 with the full payload, two data blocks, one new inode and exact spelling.
-Both released images must pass the filesystem checker. The exact-source
-Linux comparison is pending at push. Local evidence is under
+Both released images must pass the filesystem checker. The
+[exact-source comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49207678887)
+passed on `06708de`. The verified
+[archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49207678887/artifacts/16715910540)
+has SHA-256 `3e9023ee962091ffde5a5789f7cd1038f3be7b346b18dda91b8b4064618d27fe`.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-casefold-checked-copy-mtime/`.
 
 ### One checked session creates, resizes and writes the file
