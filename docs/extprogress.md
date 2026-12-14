@@ -12,18 +12,19 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · apply the traced modification time after the complete write.**
-Recover the exact-source [full content comparison](#the-full-windows-payload-fits-the-grown-file)
+**Next `do next` · connect create and resize in one private checked session.**
+Recover the exact-source [modification-time comparison](#windows-copy-modification-time-preserves-the-file)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing full content evidence as the batch. After it
-passes, use the verified driver content image as the common input for a
-private driver timestamp update and an independent Linux update. Set one
-fixed, representable modification time and preserve access time, matching
-the [Windows callback](#the-ordinary-windows-copy-has-a-callback-trace).
-Reuse the ordinary timestamp planning logic where possible. Check the
-stored timestamp, whole payload, two-block allocation, inode identity,
-original spelling and clean filesystem. Keep the prior controls and public
-casefold write refusal. Stop after one timestamp result.
+Resolve any failed or missing timestamp evidence as the batch. After it
+passes, start with the strict small linear parent and use the private
+checked operation machinery to create `Copy-Probe.bin` and grow the
+same live inode to **5,123 bytes** without allocating data blocks. Keep
+one image and one mounted session across both operations. Require inode
+number and generation from create to carry into resize, and keep the
+guard held through each durable commit and publication. Check alias
+identity, exact spelling, duplicate refusal and a clean Linux readback.
+Keep the prior controls and public casefold write refusal. Stop after
+this create-and-resize result. The joined payload write comes later.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -43,11 +44,11 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 
 | Stage | Purpose | Current evidence and remaining work |
 |---|---|---|
-| 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, the first 4 KiB content write and the sparse resize are verified. |
+| 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize and full 5,123-byte content write are verified. |
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** Linux verified the private 4 KiB write and sparse resize. The private two-block write passed locally and its Linux comparison is pending at push. Modification time, live ownership, serialization and other namespace operations need qualification. |
+| 4 | Create and change files and directories | **Active.** Linux verified the private sparse resize and full two-block write. The private modification-time update passed locally and its Linux comparison is pending at push. Live ownership, serialization and other namespace operations need qualification. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Later failures, checked release and admission remain open. |
 | 7 | Deliver Windows and device integration | **Active.** Ordinary copy, flush and release passed, and the native Windows trace identified the sparse resize before the first write. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
@@ -178,6 +179,26 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows copy modification time preserves the file
+
+The [ordinary Windows copy trace](#the-ordinary-windows-copy-has-a-callback-trace)
+supplies a modification time and leaves access time unspecified. The private
+test reuses the ordinary `utimens` planner on the live inode and commits
+`1700000123.456789100` Unix seconds. This fixed timestamp exercises precision
+representable by Windows. The plan changes only the target inode's mtime,
+ctime and checksum, inside inode-table block **67**. The public inode timestamp
+entry refuses the casefold fixture. The disposable driver checkpoint completes
+with eight writes and four flushes, with no writes to the input image.
+
+The local input is `driver-full-content.img` from the archive below, SHA-256
+`c54527253f016697131c256688cb144889b415685a4030c8d1bc555879b99359`.
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml) uses
+one verified full-content image for the driver and Linux timestamp changes.
+It requires matching cold reads of access and modification time, the full
+payload, unchanged counts and alias identity, and two clean checker reports.
+The exact-source Linux comparison is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-casefold-mtime/`.
+
 ### The full Windows payload fits the grown file
 
 The private checkpoint starts on the verified sparse-grown image and
@@ -195,8 +216,11 @@ the driver plan and a separate Linux `pwrite` start from the same
 verified grown image. Cold alias-first reads must agree on all bytes,
 the inode and exact stored name. Both final images must pass the pinned
 checker and retain a clean journal. The earlier 4 KiB write and both
-interruption controls still run. The exact-source Linux comparison is
-pending at push. Local evidence is under
+interruption controls still run. The [exact-source comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49188249900)
+passed on `829ba30`. The verified
+[archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49188249900/artifacts/16707436659)
+has SHA-256 `c6cdb538d3b3ae4ba4737c054250d75472c54b79a45fea028e6c336f2b7ee924`.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-casefold-full-content/`.
 
 ### The Windows resize stages a sparse file

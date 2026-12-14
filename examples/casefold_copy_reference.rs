@@ -294,23 +294,43 @@ fn recover_driver_content(dir: &Path, published: bool) {
 }
 
 #[cfg(unix)]
-fn compare_grown_content(dir: &Path, full_write: bool) {
+enum CopyComparison {
+    SparseGrow,
+    FullWrite,
+    ModificationTime,
+}
+
+#[cfg(unix)]
+fn compare_copy_step(dir: &Path, step: CopyComparison) {
     use std::fmt::Write as _;
 
-    let (input, label, operation, readback, allocated) = if full_write {
-        (
+    let (input, label, operation, readback, allocated) = match step {
+        CopyComparison::SparseGrow => ("empty", "sparse-grow", "grow", "grown", 0),
+        CopyComparison::FullWrite => (
             "driver-grown",
             "full-content",
             "write-full",
             "full-content",
             2,
-        )
-    } else {
-        ("empty", "sparse-grow", "grow", "grown", 0)
+        ),
+        CopyComparison::ModificationTime => (
+            "driver-full-content",
+            "timestamp",
+            "set-mtime",
+            "timestamp",
+            0,
+        ),
     };
     let input = dir.join(format!("{input}.img"));
     let before = fs::read(&input).unwrap();
     let sb = Superblock::parse(before[1024..2048].to_vec()).unwrap();
+    if matches!(step, CopyComparison::ModificationTime) {
+        save(
+            dir,
+            "timestamp-input",
+            guest_kernel_read(input.to_str().unwrap(), &content_guest("timestamp-input")),
+        );
+    }
     let reference = dir.join(format!("linux-{readback}.img"));
     let reference = reference.to_str().unwrap();
     fs::write(reference, &before).unwrap();
@@ -346,21 +366,17 @@ fn compare_grown_content(dir: &Path, full_write: bool) {
         fs::read(dir.join(format!("driver-{readback}.json"))).unwrap()
     );
     assert!(fs::read(&input).unwrap() == before);
-    if full_write {
-        let staged = fs::read(dir.join("driver-full-staged.img")).unwrap();
-        writeln!(
-            &mut hashes,
-            "{}  driver-full-staged.img",
-            sha256_hex(&staged)
-        )
-        .unwrap();
-        println!("Linux and the checkpointed driver agree on all 5123 payload bytes and two allocated blocks");
-    } else {
-        println!(
-            "Linux and the staged sparse grow agree on all 5123 bytes and zero allocated sectors"
-        );
+    let (staged, result) = match step {
+        CopyComparison::SparseGrow => (None, "Linux and the staged sparse grow agree on all 5123 bytes and zero allocated sectors"),
+        CopyComparison::FullWrite => (Some("driver-full-staged.img"), "Linux and the checkpointed driver agree on all 5123 payload bytes and two allocated blocks"),
+        CopyComparison::ModificationTime => (Some("driver-timestamp-staged.img"), "Linux and the checkpointed driver agree on modification time and preserve access time and payload"),
+    };
+    if let Some(name) = staged {
+        let image = fs::read(dir.join(name)).unwrap();
+        writeln!(&mut hashes, "{}  {name}", sha256_hex(&image)).unwrap();
     }
     fs::write(dir.join(format!("{label}.sha256")), hashes).unwrap();
+    println!("{result}");
 }
 
 #[cfg(unix)]
@@ -372,8 +388,9 @@ fn main() {
         Some("--journaled-content") => return compare_driver_content(&dir),
         Some("--recover-unpublished-content") => return recover_driver_content(&dir, false),
         Some("--recover-published-content") => return recover_driver_content(&dir, true),
-        Some("--sparse-grow") => return compare_grown_content(&dir, false),
-        Some("--full-content") => return compare_grown_content(&dir, true),
+        Some("--sparse-grow") => return compare_copy_step(&dir, CopyComparison::SparseGrow),
+        Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),
+        Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),

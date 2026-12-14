@@ -220,6 +220,70 @@ fn strict_casefold_grown_content_checkpoint() {
     println!("inode={ino} bytes={size} tail=1027 sectors=16 staged_blocks={expected:?} source writes=0 flushes=0");
 }
 
+#[test]
+fn strict_casefold_content_mtime_checkpoint() {
+    const SECONDS: i64 = 1_700_000_123;
+    const NANOS: u32 = 456_789_100;
+
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the verified full-content image");
+    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let original = std::fs::read(fixture).unwrap();
+    let dev = strict_content_device(&original, false);
+    let fs = Filesystem::mount_lazy(dev.clone()).unwrap();
+    assert!(fs.sb.is_clean() && fs.csum.enabled);
+    assert_eq!((fs.sb.block_size(), fs.sb.inode_size), (4096, 256));
+    let parent = fs.lookup_path_bytes(b"/fold_small").unwrap();
+    let alias = fs.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
+    let ino = alias.inode;
+    assert_eq!(alias.name, b"Copy-Probe.bin");
+    assert_eq!(fs.lookup_entry_at(parent, &alias.name).unwrap().inode, ino);
+    let (inode, raw) = fs.read_inode_verified(ino).unwrap();
+    assert_eq!((inode.size, inode.blocks, inode.links_count), (5123, 16, 1));
+    let handle = InodeRef::new(ino, inode.generation);
+    let omit = crate::fs::UTIME_OMIT;
+    dev.writable.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fs.apply_utimens_ino(handle, 0, omit, SECONDS, NANOS),
+        Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
+    ));
+    dev.writable.store(false, Ordering::SeqCst);
+
+    let updated = fs
+        .plan_utimens(handle, [(0, omit), (SECONDS, NANOS)])
+        .unwrap()
+        .unwrap();
+    assert_ne!(raw[0x10..0x14], updated[0x10..0x14]);
+    assert_eq!(&updated[0x10..0x14], &(SECONDS as i32).to_le_bytes());
+    assert_eq!(&updated[0x88..0x8c], &(NANOS << 2).to_le_bytes());
+    // Permit changes only to mtime, ctime, and the inode checksum.
+    for (offset, (old, new)) in raw.iter().zip(&updated).enumerate() {
+        if !matches!(offset, 0x0c..=0x13 | 0x7c..=0x7d | 0x82..=0x8b) {
+            assert_eq!(old, new, "unexpected inode byte change at {offset:#x}");
+        }
+    }
+    let mut buf = BlockBuffer::new(fs.sb.block_size());
+    fs.buffer_write_inode(&mut buf, ino, &updated).unwrap();
+    let (inode_block, offset) = bgd::locate_inode(&fs.sb, &fs.groups, ino).unwrap();
+    assert_eq!(buf.dirty.keys().copied().collect::<Vec<_>>(), [inode_block]);
+    let mut expected = fs.read_block(inode_block).unwrap();
+    let offset = offset as usize;
+    expected[offset..offset + raw.len()].copy_from_slice(&updated);
+    assert_eq!(buf.dirty[&inode_block], expected);
+    let (_, verified) = fs.buffered_inode_verified(&buf, ino).unwrap();
+    assert_eq!(verified, updated);
+    checkpoint_strict_content(
+        &fs,
+        &original,
+        buf,
+        std::path::Path::new(&output),
+        ContentCheckpoint::ModificationTime,
+    );
+    assert_eq!(dev.counts()[1..3], [0, 0]);
+    assert!(dev.bytes() == original);
+    println!("inode={ino} mtime={SECONDS}.{NANOS:09} only inode-table block {inode_block} source writes=0 flushes=0");
+}
+
 fn plan_strict_content_grow(
     fs: &Filesystem,
     original: &[u8],
@@ -286,6 +350,7 @@ fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {
 enum ContentCheckpoint {
     FirstBlock,
     FullPayload,
+    ModificationTime,
 }
 
 fn checkpoint_strict_content(
@@ -325,6 +390,13 @@ fn checkpoint_strict_content(
             "driver-full-staged.img",
             "driver-full-content.img",
             "Driver full content",
+        ),
+        ContentCheckpoint::ModificationTime => (
+            3,
+            8,
+            "driver-timestamp-staged.img",
+            "driver-timestamp.img",
+            "Driver timestamp",
         ),
     };
     assert_eq!(logged, expected_logged);

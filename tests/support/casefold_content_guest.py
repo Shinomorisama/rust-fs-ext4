@@ -17,6 +17,7 @@ alias = parent + b"/copy-probe.bin"
 names = [b"Caf\xc3\xa9", b"Copy-Probe.bin", b"ReadMe"]
 full_payload = bytes((i * 29 + 7) % 256 for i in range(5123))
 payload = full_payload[:4096]
+mtime_ns = 1_700_000_123_456_789_100
 
 
 def create_empty(path):
@@ -40,13 +41,21 @@ elif phase == "grow":
         assert os.fstat(stream.fileno()).st_size == 0
         os.ftruncate(stream.fileno(), 5123)
         os.fsync(stream.fileno())
+elif phase == "set-mtime":
+    with open(alias, "rb") as stream:
+        fd = stream.fileno()
+        before = os.fstat(fd)
+        assert before.st_mtime_ns != mtime_ns
+        os.utime(fd, ns=(before.st_atime_ns, mtime_ns))
+        os.fsync(fd)
 else:
+    content_phase = "full-content" if phase in ("timestamp-input", "timestamp") else phase
     expected, sectors, allocated = {
         "empty": (b"", 0, 0),
         "content": (payload, 8, 1),
         "grown": (bytes(5123), 0, 0),
         "full-content": (full_payload, 16, 2),
-    }[phase]
+    }[content_phase]
     # Open the alias first, before enumerating the directory or opening its stored name.
     with open(alias, "rb") as stream:
         actual = stream.read()
@@ -78,4 +87,11 @@ else:
                      payload_sha256=hashlib.sha256(expected).hexdigest(),
                      free_blocks=empty["free_blocks"] - allocated)
         assert report == empty, (report, empty)
+    if phase in ("timestamp-input", "timestamp"):
+        assert (through_alias.st_atime_ns, through_alias.st_mtime_ns) == (exact.st_atime_ns, exact.st_mtime_ns)
+        report.update(atime_ns=exact.st_atime_ns, mtime_ns=exact.st_mtime_ns)
+    if phase == "timestamp":
+        with open(os.path.join(os.path.dirname(os.environ["IMG"]), "timestamp-input.json")) as stream:
+            before = json.load(stream)
+        assert report == dict(before, mtime_ns=mtime_ns), (report, before)
     print(json.dumps(report, sort_keys=True))
