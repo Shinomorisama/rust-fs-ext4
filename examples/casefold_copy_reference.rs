@@ -435,25 +435,42 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
 }
 
 #[cfg(unix)]
-fn compare_copy_release(dir: &Path) {
+enum CopyRelease {
+    Flush,
+    CallbackGuards,
+}
+
+#[cfg(unix)]
+fn compare_copy_release(dir: &Path, step: CopyRelease) {
     use std::fmt::Write as _;
 
+    let (phase, label, result) = match step {
+        CopyRelease::Flush => (
+            "driver-copy-flushed",
+            "copy-release",
+            "Linux verifies the copied file after explicit checked flush and release",
+        ),
+        CopyRelease::CallbackGuards => (
+            "driver-copy-callbacks",
+            "copy-callbacks",
+            "Linux verifies the copied file after separate guarded callbacks",
+        ),
+    };
     let input = fs::read(dir.join("fixture.img")).unwrap();
     let sb = Superblock::parse(input[1024..2048].to_vec()).unwrap();
-    let path = dir.join("driver-copy-flushed.img");
+    let path = dir.join(format!("{phase}.img"));
     let image = path.to_str().unwrap();
     let released = fs::read(&path).unwrap();
     save(
         dir,
-        "driver-copy-flushed",
+        phase,
         guest_kernel_read(image, &content_guest("copy-timestamp")),
     );
     assert_eq!(
-        fs::read(dir.join("driver-copy-flushed.json")).unwrap(),
+        fs::read(dir.join(format!("{phase}.json"))).unwrap(),
         fs::read(dir.join("linux-copy-timestamp.json")).unwrap()
     );
-    let (blocks, inodes, group_blocks, group_inodes) =
-        check_reference_image(image, dir, "driver-copy-flushed");
+    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, phase);
     assert_eq!(
         (blocks, inodes),
         (sb.free_blocks_count - 2, sb.free_inodes_count - 1)
@@ -462,22 +479,21 @@ fn compare_copy_release(dir: &Path) {
     assert!(fs::read(&path).unwrap() == released);
 
     let mut hashes = String::new();
-    writeln!(
-        &mut hashes,
-        "{}  driver-copy-flushed.img",
-        sha256_hex(&released)
-    )
-    .unwrap();
-    for name in [
-        "driver-copy-flush-failed.img",
-        "driver-copy-flush-failed-before.json",
-        "driver-copy-flushed-before.json",
-    ] {
-        let bytes = fs::read(dir.join(name)).unwrap();
-        writeln!(&mut hashes, "{}  {name}", sha256_hex(&bytes)).unwrap();
+    writeln!(&mut hashes, "{}  {phase}.img", sha256_hex(&released)).unwrap();
+    let before = format!("{phase}-before.json");
+    let bytes = fs::read(dir.join(&before)).unwrap();
+    writeln!(&mut hashes, "{}  {before}", sha256_hex(&bytes)).unwrap();
+    if matches!(step, CopyRelease::Flush) {
+        for name in [
+            "driver-copy-flush-failed.img",
+            "driver-copy-flush-failed-before.json",
+        ] {
+            let bytes = fs::read(dir.join(name)).unwrap();
+            writeln!(&mut hashes, "{}  {name}", sha256_hex(&bytes)).unwrap();
+        }
     }
-    fs::write(dir.join("copy-release.sha256"), hashes).unwrap();
-    println!("Linux verifies the copied file after explicit checked flush and release");
+    fs::write(dir.join(format!("{label}.sha256")), hashes).unwrap();
+    println!("{result}");
 }
 
 #[cfg(unix)]
@@ -497,7 +513,8 @@ fn main() {
         Some("--copy-timestamp") => {
             return compare_copy_step(&dir, CopyComparison::CreateGrowWriteMtime)
         }
-        Some("--copy-release") => return compare_copy_release(&dir),
+        Some("--copy-release") => return compare_copy_release(&dir, CopyRelease::Flush),
+        Some("--copy-callbacks") => return compare_copy_release(&dir, CopyRelease::CallbackGuards),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),

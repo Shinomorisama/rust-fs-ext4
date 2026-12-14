@@ -295,6 +295,7 @@ enum CheckedCopyStep {
     Write,
     ModificationTime,
     FlushAndRelease { fail_flush: bool },
+    CallbackGuards,
 }
 
 #[test]
@@ -318,6 +319,35 @@ fn strict_casefold_copy_flush_and_release_checked() {
     strict_casefold_checked_copy(CheckedCopyStep::FlushAndRelease { fail_flush: true });
 }
 
+#[test]
+fn strict_casefold_copy_separate_callback_guards() {
+    strict_casefold_checked_copy(CheckedCopyStep::CallbackGuards);
+}
+
+fn strict_copy_next_guard<'a>(
+    fs: &'a Filesystem,
+    context: MountOperation<'a>,
+    separate_callbacks: bool,
+) -> MountOperation<'a> {
+    if separate_callbacks {
+        drop(context);
+        fs.chmod_operation().unwrap()
+    } else {
+        context
+    }
+}
+
+fn strict_copy_stage_write(
+    fs: &Filesystem,
+    context: &MountOperation<'_>,
+    handle: InodeRef,
+    payload: &[u8],
+) -> Result<(BlockBuffer, u64)> {
+    fs.check_chmod_context(context)?;
+    let (inode, raw) = fs.live_inode(handle)?;
+    fs.stage_pwrite_chunk(handle.ino, inode, raw, 0, payload.len() as u64, payload)
+}
+
 fn strict_casefold_checked_copy(step: CheckedCopyStep) {
     use crate::jbd2::read_checked_recovery_superblock;
     use crate::journal_writer::JournalWriter;
@@ -329,8 +359,11 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
     let write_payload = !matches!(step, CheckedCopyStep::Resize);
     let set_mtime = matches!(
         step,
-        CheckedCopyStep::ModificationTime | CheckedCopyStep::FlushAndRelease { .. }
+        CheckedCopyStep::ModificationTime
+            | CheckedCopyStep::FlushAndRelease { .. }
+            | CheckedCopyStep::CallbackGuards
     );
+    let separate_callbacks = matches!(step, CheckedCopyStep::CallbackGuards);
     let failed_flush = matches!(step, CheckedCopyStep::FlushAndRelease { fail_flush: true });
     let payload: Vec<_> = (0..SIZE).map(|i| ((i * 29 + 7) % 256) as u8).collect();
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
@@ -398,7 +431,7 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             context.operation.check(before_create),
             Err(Error::Stale)
         ));
-        let (inode, raw) = fs.live_inode(child).unwrap();
+        let (inode, _) = fs.live_inode(child).unwrap();
         assert!(inode.is_file() && inode.has_extents() && !inode.has_inline_data());
         assert_eq!((inode.size, inode.blocks, inode.links_count), (0, 0, 1));
         assert!(matches!(
@@ -412,7 +445,9 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
         ));
         assert_eq!(dev.counts()[1..3], after_create[1..3]);
 
+        context = strict_copy_next_guard(&fs, context, separate_callbacks);
         let before_resize = context.operation.stamp().unwrap();
+        let (inode, raw) = fs.live_inode(child).unwrap();
         let resized = fs
             .build_sparse_grow_inode(child.ino, &inode, raw, SIZE)
             .unwrap();
@@ -425,16 +460,30 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
         ));
         assert_eq!(dev.counts()[1] - after_create[1], 7);
         assert_eq!(dev.counts()[2] - after_create[2], 4);
-        let (after, raw) = fs.live_inode(child).unwrap();
+        let (after, _) = fs.live_inode(child).unwrap();
         assert_eq!((after.size, after.blocks, after.links_count), (SIZE, 0, 1));
         assert_eq!(after.block, inode.block);
         if write_payload {
+            context = strict_copy_next_guard(&fs, context, separate_callbacks);
+            if separate_callbacks {
+                let stamp = context.operation.stamp().unwrap();
+                let counts = dev.counts();
+                let image = dev.bytes();
+                let stale = InodeRef::new(child.ino, after.generation.wrapping_add(1));
+                assert!(matches!(
+                    strict_copy_stage_write(&fs, &context, stale, &payload),
+                    Err(Error::Stale)
+                ));
+                context.operation.check(stamp).unwrap();
+                assert_eq!(dev.counts()[1..3], counts[1..3]);
+                assert!(dev.bytes() == image);
+                println!("stale write handle for inode {} refused before commit with zero writes and flushes", child.ino);
+                context = strict_copy_next_guard(&fs, context, separate_callbacks);
+            }
             let before_write = context.operation.stamp().unwrap();
             let counts = dev.counts();
             let sb = Superblock::read(dev.as_ref()).unwrap();
-            let (buf, size) = fs
-                .stage_pwrite_chunk(child.ino, after, raw, 0, SIZE, &payload)
-                .unwrap();
+            let (buf, size) = strict_copy_stage_write(&fs, &context, child, &payload).unwrap();
             assert_eq!(size, SIZE);
             assert_eq!(dev.counts()[1..3], counts[1..3]);
             fs.check_chmod_context(&context).unwrap();
@@ -445,7 +494,7 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             ));
             assert_eq!(dev.counts()[2] - counts[2], 4);
 
-            let (written, raw_written) = fs.live_inode(child).unwrap();
+            let (written, _) = fs.live_inode(child).unwrap();
             assert_eq!(
                 (written.size, written.blocks, written.links_count),
                 (SIZE, 16, 1)
@@ -462,8 +511,10 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             assert_eq!(updated.free_inodes_count, sb.free_inodes_count);
 
             if set_mtime {
+                context = strict_copy_next_guard(&fs, context, separate_callbacks);
                 let before_mtime = context.operation.stamp().unwrap();
                 let counts = dev.counts();
+                let (written, raw_written) = fs.live_inode(child).unwrap();
                 let attr = strict_copy_mtime_plan(&fs, child, &raw_written);
                 assert_eq!(dev.counts()[1..3], counts[1..3]);
                 fs.check_chmod_context(&context).unwrap();
@@ -523,6 +574,12 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             "driver-copy-flush-failed",
             "flush failure and refused finish",
         ),
+        CheckedCopyStep::CallbackGuards => (
+            4,
+            16,
+            "driver-copy-callbacks",
+            "separate callback guards completed",
+        ),
     };
     let live_journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
     assert_eq!(
@@ -534,7 +591,10 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             & features::Incompat::RECOVER.bits(),
         0
     );
-    if matches!(step, CheckedCopyStep::FlushAndRelease { .. }) {
+    if matches!(
+        step,
+        CheckedCopyStep::FlushAndRelease { .. } | CheckedCopyStep::CallbackGuards
+    ) {
         let counts = dev.counts();
         let bytes = dev.bytes();
         if failed_flush {
