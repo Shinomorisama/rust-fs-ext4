@@ -299,6 +299,7 @@ enum CopyComparison {
     FullWrite,
     ModificationTime,
     CreateGrow,
+    CreateGrowWrite,
 }
 
 #[cfg(unix)]
@@ -330,6 +331,14 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
             "create-grown",
             "grown",
             (0, 1),
+        ),
+        CopyComparison::CreateGrowWrite => (
+            "fixture",
+            "copy-content",
+            "create-grow-write",
+            "copy-content",
+            "full-content",
+            (2, 1),
         ),
     };
     let input = dir.join(format!("{input}.img"));
@@ -388,12 +397,13 @@ fn compare_copy_step(dir: &Path, step: CopyComparison) {
         CopyComparison::FullWrite => (Some("driver-full-staged.img"), "Linux and the checkpointed driver agree on all 5123 payload bytes and two allocated blocks"),
         CopyComparison::ModificationTime => (Some("driver-timestamp-staged.img"), "Linux and the checkpointed driver agree on modification time and preserve access time and payload"),
         CopyComparison::CreateGrow => (None, "Linux and the checked driver agree on create followed by sparse resize in one session"),
+        CopyComparison::CreateGrowWrite => (None, "Linux and the checked driver agree on the 5123-byte payload after create and resize in one session"),
     };
     if let Some(name) = staged {
         let image = fs::read(dir.join(name)).unwrap();
         writeln!(&mut hashes, "{}  {name}", sha256_hex(&image)).unwrap();
     }
-    if matches!(step, CopyComparison::CreateGrow) {
+    if input.ends_with("fixture.img") {
         writeln!(&mut hashes, "{}  fixture.img", sha256_hex(&before)).unwrap();
     }
     fs::write(dir.join(format!("{label}.sha256")), hashes).unwrap();
@@ -413,6 +423,7 @@ fn main() {
         Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),
         Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),
         Some("--create-grow") => return compare_copy_step(&dir, CopyComparison::CreateGrow),
+        Some("--copy-content") => return compare_copy_step(&dir, CopyComparison::CreateGrowWrite),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),

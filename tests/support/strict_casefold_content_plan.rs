@@ -286,6 +286,15 @@ fn strict_casefold_content_mtime_checkpoint() {
 
 #[test]
 fn strict_casefold_create_then_grow_checked() {
+    strict_casefold_checked_copy(false);
+}
+
+#[test]
+fn strict_casefold_create_grow_write_checked() {
+    strict_casefold_checked_copy(true);
+}
+
+fn strict_casefold_checked_copy(write_payload: bool) {
     use crate::jbd2::read_checked_recovery_superblock;
     use crate::journal_writer::JournalWriter;
     use std::io::Write;
@@ -293,6 +302,7 @@ fn strict_casefold_create_then_grow_checked() {
     const NAME: &[u8] = b"Copy-Probe.bin";
     const ALIAS: &[u8] = b"copy-probe.bin";
     const SIZE: u64 = 5123;
+    let payload: Vec<_> = (0..SIZE).map(|i| ((i * 29 + 7) % 256) as u8).collect();
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
         .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
     let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
@@ -383,9 +393,42 @@ fn strict_casefold_create_then_grow_checked() {
         ));
         assert_eq!(dev.counts()[1] - after_create[1], 7);
         assert_eq!(dev.counts()[2] - after_create[2], 4);
-        let (after, _) = fs.live_inode(child).unwrap();
+        let (after, raw) = fs.live_inode(child).unwrap();
         assert_eq!((after.size, after.blocks, after.links_count), (SIZE, 0, 1));
         assert_eq!(after.block, inode.block);
+        if write_payload {
+            let before_write = context.operation.stamp().unwrap();
+            let counts = dev.counts();
+            let sb = Superblock::read(dev.as_ref()).unwrap();
+            let (buf, size) = fs
+                .stage_pwrite_chunk(child.ino, after, raw, 0, SIZE, &payload)
+                .unwrap();
+            assert_eq!(size, SIZE);
+            assert_eq!(dev.counts()[1..3], counts[1..3]);
+            fs.check_chmod_context(&context).unwrap();
+            context.effect(|| fs.commit_block_buffer(buf)).unwrap();
+            assert!(matches!(
+                context.operation.check(before_write),
+                Err(Error::Stale)
+            ));
+            assert_eq!(dev.counts()[2] - counts[2], 4);
+
+            let (written, _) = fs.live_inode(child).unwrap();
+            assert_eq!(
+                (written.size, written.blocks, written.links_count),
+                (SIZE, 16, 1)
+            );
+            let first = fs.map_inode_logical(&written, 0).unwrap().unwrap();
+            let second = fs.map_inode_logical(&written, 1).unwrap().unwrap();
+            assert_ne!(first, second);
+            assert_eq!(fs.read_block(first).unwrap(), payload[..4096]);
+            let tail = fs.read_block(second).unwrap();
+            assert_eq!(tail[..1027], payload[4096..]);
+            assert!(tail[1027..].iter().all(|&byte| byte == 0));
+            let updated = Superblock::read(dev.as_ref()).unwrap();
+            assert_eq!(updated.free_blocks_count + 2, sb.free_blocks_count);
+            assert_eq!(updated.free_inodes_count, sb.free_inodes_count);
+        }
         for name in [ALIAS, NAME] {
             let entry = fs.lookup_entry_at(parent, name).unwrap();
             assert_eq!((entry.inode, entry.name.as_slice()), (child.ino, NAME));
@@ -395,10 +438,22 @@ fn strict_casefold_create_then_grow_checked() {
     assert!(casefold_refusal(
         fs.apply_truncate_ino(child_ref, SIZE + 1).unwrap_err()
     ));
+    if write_payload {
+        let counts = dev.counts();
+        assert!(casefold_refusal(
+            fs.apply_pwrite_ino(child_ref, 0, &payload).unwrap_err()
+        ));
+        assert_eq!(dev.counts()[1..3], counts[1..3]);
+    }
+    let (operations, sectors, name, label) = if write_payload {
+        (3, 16, "driver-copy-content.img", "create, grow and write")
+    } else {
+        (2, 0, "driver-create-grown.img", "create and grow")
+    };
     let live_journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
     assert_eq!(
         (live_journal.sequence, live_journal.start),
-        (before.sequence.wrapping_add(2), 0)
+        (before.sequence.wrapping_add(operations), 0)
     );
     assert_ne!(
         Superblock::read(dev.as_ref()).unwrap().feature_incompat
@@ -418,14 +473,13 @@ fn strict_casefold_create_then_grow_checked() {
         0
     );
     assert_eq!(journal.sequence, live_journal.sequence);
-    assert_eq!(reopened.live_inode(child_ref).unwrap().0.size, SIZE);
-    let mut file =
-        std::fs::File::create_new(std::path::Path::new(&output).join("driver-create-grown.img"))
-            .unwrap();
+    let (child, _) = reopened.live_inode(child_ref).unwrap();
+    assert_eq!((child.size, child.blocks), (SIZE, sectors));
+    let mut file = std::fs::File::create_new(std::path::Path::new(&output).join(name)).unwrap();
     file.write_all(&dev.bytes()).unwrap();
     file.sync_all().unwrap();
     assert!(std::fs::read(fixture).unwrap() == original);
-    println!("create and grow inode={} generation={} size={SIZE} sectors=0 journal sequence {} -> {} cursor {}", child_ref.ino, reopened.live_inode(child_ref).unwrap().0.generation, before.sequence, journal.sequence, journal.start);
+    println!("{label} inode={} generation={} size={SIZE} sectors={sectors} journal sequence {} -> {} cursor {}", child_ref.ino, child.generation, before.sequence, journal.sequence, journal.start);
 }
 
 fn plan_strict_content_grow(

@@ -98,6 +98,11 @@ jobs:
               2>&1 | tee tmp/strict-casefold-copy/create-grow-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/create-grow-plan.log
             target/debug/examples/casefold_copy_reference --create-grow
+            FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
+              cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_create_grow_write_checked -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/copy-content-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/copy-content-plan.log
+            target/debug/examples/casefold_copy_reference --copy-content
           ' 2>&1 | tee tmp/strict-casefold-copy/session.log
           (
             cd tmp/strict-casefold-copy
@@ -109,6 +114,7 @@ jobs:
             sha256sum -c full-content.sha256
             sha256sum -c timestamp.sha256
             sha256sum -c create-grow.sha256
+            sha256sum -c copy-content.sha256
             grep -Fxq 'Linux content reference passed: alias-first readback, one allocated block and two clean images' session.log
             grep -Fxq 'Driver content matches the cold Linux reference' session.log
             grep -Fxq 'Linux keeps the file empty after an unpublished content transaction' session.log
@@ -117,6 +123,7 @@ jobs:
             grep -Fxq 'Linux and the checkpointed driver agree on all 5123 payload bytes and two allocated blocks' session.log
             grep -Fxq 'Linux and the checkpointed driver agree on modification time and preserve access time and payload' session.log
             grep -Fxq 'Linux and the checked driver agree on create followed by sparse resize in one session' session.log
+            grep -Fxq 'Linux and the checked driver agree on the 5123-byte payload after create and resize in one session' session.log
           )
 
       - name: Verify the archived strict fixture

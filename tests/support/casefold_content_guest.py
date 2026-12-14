@@ -26,11 +26,11 @@ def create_empty(path):
 
 
 phase, = sys.argv[1:]
-if phase in ("create", "create-grow"):
+if phase in ("create", "create-grow", "create-grow-write"):
     assert sorted(os.listdir(parent)) == [names[0], names[2]]
     with open(stored, "xb") as stream:
         assert outcome(lambda: create_empty(alias)) == errno.EEXIST
-        if phase == "create-grow":
+        if phase in ("create-grow", "create-grow-write"):
             fd = stream.fileno()
             before = os.fstat(fd)
             assert (before.st_size, before.st_blocks) == (0, 0)
@@ -38,6 +38,11 @@ if phase in ("create", "create-grow"):
             os.fsync(fd)
             after = os.fstat(fd)
             assert (after.st_ino, after.st_size, after.st_blocks) == (before.st_ino, 5123, 0)
+            if phase == "create-grow-write":
+                assert os.pwrite(fd, full_payload, 0) == len(full_payload)
+                os.fsync(fd)
+                written = os.fstat(fd)
+                assert (written.st_ino, written.st_size, written.st_blocks) == (before.st_ino, 5123, 16)
 elif phase in ("write", "write-full"):
     data, initial_size = (full_payload, 5123) if phase == "write-full" else (payload, 0)
     with open(alias, "r+b", buffering=0) as stream:
