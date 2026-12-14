@@ -15,11 +15,12 @@
 #![cfg(unix)]
 
 use fs_ext4::block_io::{BlockDevice, FileDevice};
+use fs_ext4::capi::*;
 use fs_ext4::inode::Inode;
 use fs_ext4::jbd2;
 use fs_ext4::Filesystem;
 use fs_ext4_test_support::oracle;
-use std::sync::Arc;
+use std::{ffi::CString, mem::MaybeUninit, sync::Arc};
 
 const BS: usize = 4096;
 /// `s_sequence`, big-endian, in the JBD2 superblock.
@@ -83,7 +84,7 @@ fn large_pwrites_cut_to_the_journal_read_back_through_debugfs() {
 
     let two = pattern(3, 2 * 1024 * 1024);
     let twelve = pattern(11, 12 * 1024 * 1024);
-    {
+    let before_copy = {
         let dev = FileDevice::open_rw(&image).unwrap();
         let fs = Filesystem::mount(Arc::new(dev) as Arc<dyn BlockDevice>).unwrap();
         let journal_blocks = {
@@ -110,9 +111,61 @@ fn large_pwrites_cut_to_the_journal_read_back_through_debugfs() {
             (3..=6).contains(&transactions),
             "a 12 MiB write over a 4 MiB journal took {transactions} transactions"
         );
+        let ino = fs.apply_create("/callback.bin", 0o644).unwrap();
+        fs.apply_truncate_ino(ino, 5123).unwrap();
+        journal_sequence(&fs)
+    };
+
+    let payload: Vec<u8> = (0..5123).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+    let name = CString::new(image.as_str()).unwrap();
+    let target = CString::new("/callback.bin").unwrap();
+    unsafe {
+        let handle = fs_ext4_mount_rw(name.as_ptr());
+        assert!(!handle.is_null());
+        let mut attr = MaybeUninit::uninit();
+        assert_eq!(fs_ext4_stat(handle, target.as_ptr(), attr.as_mut_ptr()), 0);
+        let before = attr.assume_init();
+        assert_eq!((before.size, before.blocks_512), (5123, 0));
+        assert_eq!(
+            fs_ext4_pwrite_ino(
+                handle,
+                before.inode,
+                before.generation,
+                payload.as_ptr().cast(),
+                5123,
+                0
+            ),
+            5123
+        );
+        let mut attr = MaybeUninit::uninit();
+        assert_eq!(
+            fs_ext4_stat_ino(handle, before.inode, before.generation, attr.as_mut_ptr()),
+            0
+        );
+        let written = attr.assume_init();
+        assert_eq!(
+            (
+                written.inode,
+                written.generation,
+                written.size,
+                written.blocks_512
+            ),
+            (before.inode, before.generation, 5123, 16)
+        );
+        assert_eq!(fs_ext4_finish(handle), 0);
     }
+    let fs = Filesystem::mount_lazy(Arc::new(FileDevice::open(&image).unwrap())).unwrap();
+    assert_eq!(journal_sequence(&fs).wrapping_sub(before_copy), 1);
+    drop(fs);
 
     fs_ext4_test_support::assert_e2fsck_clean(&image, "e2fsck -fn");
+    assert!(
+        dump(&image, "/callback.bin") == payload,
+        "debugfs read back different bytes for /callback.bin"
+    );
+    println!(
+        "C inode write matched 5123 payload bytes, two data blocks and one journal transaction"
+    );
     assert!(
         dump(&image, "/two.bin") == two,
         "debugfs read back different bytes for /two.bin"

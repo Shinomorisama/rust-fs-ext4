@@ -6437,9 +6437,7 @@ impl Filesystem {
 
     /// [`apply_pwrite`](Self::apply_pwrite) of a path given as bytes, never decoded.
     pub(crate) fn apply_pwrite_bytes(&self, path: &[u8], offset: u64, data: &[u8]) -> Result<u64> {
-        self.refuse_write()?;
-        let ino = self.resolve(path)?;
-        self.apply_pwrite_ino(ino, offset, data)
+        self.guarded_pwrite_bytes(path, offset, data)
     }
 
     /// [`apply_pwrite`](Self::apply_pwrite) on the inode `r` names.
@@ -6449,60 +6447,7 @@ impl Filesystem {
         offset: u64,
         data: &[u8],
     ) -> Result<u64> {
-        self.refuse_write()?;
-        let r = r.into();
-        let ino = r.ino;
-        let (inode, raw) = self.live_inode(r)?;
-        if !inode.is_file() {
-            return Err(Error::InvalidArgument(
-                "pwrite target is not a regular file",
-            ));
-        }
-        if !inode.has_extents() && !inode.has_inline_data() {
-            return Err(Error::InvalidArgument(
-                "pwrite: legacy (non-extents) inodes not supported in v1",
-            ));
-        }
-
-        if data.is_empty() {
-            // No-op (no size change either — a zero-length pwrite at any
-            // offset is a no-op per POSIX `pwrite(2)`).
-            return Ok(inode.size);
-        }
-
-        let bs = self.sb.block_size() as u64;
-        let len = data.len() as u64;
-        let end = offset
-            .checked_add(len)
-            .ok_or(Error::InvalidArgument("pwrite: offset+len overflow"))?;
-
-        // A pwrite journals its data blocks and its metadata in ONE
-        // transaction, and a transaction has to fit in the journal: the
-        // writer checkpoints every commit, so the whole log is free for each
-        // one, and it refuses a transaction longer than that. A write larger
-        // than the chunk the journal can take is cut into block-aligned
-        // chunks, each its own transaction and each atomic (POSIX pwrite is
-        // not atomic across a large range anyway). A transaction carries as
-        // many descriptor blocks as it needs (#147), so descriptor capacity
-        // is not the bound; it only counts toward the journal's length (#293).
-        let max_data_blocks = self.pwrite_chunk_blocks();
-        let max_chunk = max_data_blocks * bs;
-        if len > max_chunk {
-            let mut chunk_off = 0u64;
-            while chunk_off < len {
-                let take = max_chunk.min(len - chunk_off);
-                let s = chunk_off as usize;
-                let e = (chunk_off + take) as usize;
-                self.apply_pwrite_ino(r, offset + chunk_off, &data[s..e])?;
-                chunk_off += take;
-            }
-            let (after, _) = self.read_inode_verified(ino)?;
-            return Ok(after.size);
-        }
-
-        let (buf, new_size) = self.stage_pwrite_chunk(ino, inode, raw, offset, end, data)?;
-        self.commit_block_buffer(buf)?;
-        Ok(new_size)
+        self.guarded_pwrite_from(r, offset, data)
     }
 
     /// Plan one non-empty chunk using the verified live inode and checked end offset.

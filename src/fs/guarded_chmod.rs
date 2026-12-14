@@ -118,7 +118,7 @@ impl Filesystem {
     /// Link-only trusted whole-plan boundary; no generic ownership seal.
     fn commit_link_in(&self, context: &mut MountOperation<'_>, mut plan: LinkPlan) -> Result<u32> {
         self.check_chmod_context(context)?;
-        self.prepare_link_buffer(&mut plan.buf)?;
+        self.prepare_optional_dirty_superblock(&mut plan.buf)?;
         if !self.marked_not_clean.load(Ordering::SeqCst) {
             context.effect(|| self.mark_not_clean_once())?;
         }
@@ -128,20 +128,20 @@ impl Filesystem {
         Ok(target)
     }
 
-    fn prepare_link_buffer(&self, buf: &mut BlockBuffer) -> Result<()> {
+    fn prepare_optional_dirty_superblock(&self, buf: &mut BlockBuffer) -> Result<()> {
         let bs = u64::from(self.sb.block_size());
         let offset = crate::superblock::SUPERBLOCK_OFFSET;
-        // Existing-inode links can genuinely stage no primary SB at all.
+        // Operations without allocation changes can omit the primary superblock.
         let Some(block) = buf.dirty.get_mut(&(offset / bs)) else {
             return Ok(());
         };
         let start = (offset % bs) as usize;
         if block.len() != bs as usize || start + 1024 > block.len() {
-            return Err(Error::Corrupt("link prepared superblock shape"));
+            return Err(Error::Corrupt("prepared superblock shape"));
         }
         let sb = &mut block[start..start + 1024];
         if u16::from_le_bytes(sb[0x38..0x3a].try_into().unwrap()) != crate::superblock::EXT4_MAGIC {
-            return Err(Error::Corrupt("link prepared superblock magic"));
+            return Err(Error::Corrupt("prepared superblock magic"));
         }
         let state = u16::from_le_bytes(sb[0x3a..0x3c].try_into().unwrap());
         sb[0x3a..0x3c].copy_from_slice(&(state & !crate::superblock::EXT4_VALID_FS).to_le_bytes());
@@ -874,12 +874,109 @@ impl Filesystem {
     ) -> Result<()> {
         let mut buf = BlockBuffer::new(self.sb.block_size());
         self.buffer_write_inode(&mut buf, ino, raw)?;
+        self.commit_guarded_buffer(context, buf)
+    }
+
+    fn commit_guarded_buffer(
+        &self,
+        context: &mut MountOperation<'_>,
+        mut buf: BlockBuffer,
+    ) -> Result<()> {
+        // A buffer staged before the first write can contain a clean superblock.
+        // Its checkpoint must preserve the live dirty marker.
+        self.prepare_optional_dirty_superblock(&mut buf)?;
         // Planning refusals above have no uncertain-write effect. Both actual
         // mutation phases include all callbacks, flushes and completion checks.
         if !self.marked_not_clean.load(Ordering::SeqCst) {
             context.effect(|| self.mark_not_clean_once())?;
         }
         context.effect(|| self.commit_block_buffer(buf))
+    }
+
+    pub(super) fn guarded_pwrite_bytes(
+        &self,
+        path: &[u8],
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64> {
+        let mut context = self.chmod_operation()?;
+        self.write_refusal()?;
+        let target = self.resolve(path)?;
+        self.pwrite_ino_in(&mut context, target.into(), offset, data)
+    }
+
+    pub(super) fn guarded_pwrite_from(
+        &self,
+        target: impl Into<InodeRef>,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64> {
+        let mut context = self.chmod_operation()?;
+        self.write_refusal()?;
+        self.pwrite_ino_in(&mut context, target.into(), offset, data)
+    }
+
+    fn pwrite_ino_in(
+        &self,
+        context: &mut MountOperation<'_>,
+        r: InodeRef,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64> {
+        self.check_chmod_context(context)?;
+        self.write_refusal()?;
+        let ino = r.ino;
+        let (inode, raw) = self.live_inode(r)?;
+        if !inode.is_file() {
+            return Err(Error::InvalidArgument(
+                "pwrite target is not a regular file",
+            ));
+        }
+        if !inode.has_extents() && !inode.has_inline_data() {
+            return Err(Error::InvalidArgument(
+                "pwrite: legacy (non-extents) inodes not supported in v1",
+            ));
+        }
+
+        if data.is_empty() {
+            // No-op (no size change either — a zero-length pwrite at any
+            // offset is a no-op per POSIX `pwrite(2)`).
+            return Ok(inode.size);
+        }
+
+        let bs = self.sb.block_size() as u64;
+        let len = data.len() as u64;
+        let end = offset
+            .checked_add(len)
+            .ok_or(Error::InvalidArgument("pwrite: offset+len overflow"))?;
+
+        // A pwrite journals its data blocks and its metadata in ONE
+        // transaction, and a transaction has to fit in the journal: the
+        // writer checkpoints every commit, so the whole log is free for each
+        // one, and it refuses a transaction longer than that. A write larger
+        // than the chunk the journal can take is cut into block-aligned
+        // chunks, each its own transaction and each atomic (POSIX pwrite is
+        // not atomic across a large range anyway). A transaction carries as
+        // many descriptor blocks as it needs (#147), so descriptor capacity
+        // is not the bound; it only counts toward the journal's length (#293).
+        let max_data_blocks = self.pwrite_chunk_blocks();
+        let max_chunk = max_data_blocks * bs;
+        if len > max_chunk {
+            let mut chunk_off = 0u64;
+            while chunk_off < len {
+                let take = max_chunk.min(len - chunk_off);
+                let s = chunk_off as usize;
+                let e = (chunk_off + take) as usize;
+                self.pwrite_ino_in(context, r, offset + chunk_off, &data[s..e])?;
+                chunk_off += take;
+            }
+            let (after, _) = self.read_inode_verified(ino)?;
+            return Ok(after.size);
+        }
+
+        let (buf, new_size) = self.stage_pwrite_chunk(ino, inode, raw, offset, end, data)?;
+        self.commit_guarded_buffer(context, buf)?;
+        Ok(new_size)
     }
 
     pub(super) fn guarded_truncate_from(
@@ -1628,6 +1725,7 @@ mod tests {
     mod policy_rmdir_calls;
     mod policy_unlink_calls;
     mod public_calls;
+    mod pwrite_calls;
     mod removexattr_calls;
     mod rmdir_calls;
     mod setxattr_calls;

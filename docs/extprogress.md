@@ -12,17 +12,18 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · guard the live inode write used by the copy callback.**
-Recover the exact-source [live sparse-resize evidence](#live-sparse-resize-validates-the-inode-before-writing)
+**Next `do next` · verify the guarded entries in the ordinary Windows copy.**
+Recover the exact-source [live write evidence](#live-positional-write-guards-the-file-through-commit)
 from the [compatibility workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/upstream-compat.yml?query=branch%3Acasefold-rw)
 and the [casefold copy workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing resize evidence as the batch. After it
-passes, guard `apply_pwrite_ino` and its existing C caller from generation
-validation through commit and allocation publication. Demonstrate the
-single-call 5,123-byte write after sparse resize on an admitted ordinary
-image, and verify that a stale generation causes zero writes and flushes.
-Keep existing coverage for partial writes, inline data, large chunked
-writes and public casefold refusal. Stop after the live write entry result.
+Resolve any failed or missing live write evidence as the batch. After it
+passes, run the [checked WinFsp copy trace](../.github/workflows/casefold-winfsp-checked.yml)
+on the current source and a disposable ordinary image. Confirm that the
+adapter reaches the live inode resize and write entries and carries the
+same inode and generation through the traced 5,123-byte copy. Require the
+timestamp update, explicit flush and checked release, and verify the
+released image in Linux. Keep the strict casefold write refusal and
+read-only controls. Stop after this one ordinary Windows copy result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -46,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | Encoding and per-directory checks exist. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** Linux verified the full private copy across separate callback guards. The live Rust and C sparse-resize entry passed locally. The current Linux comparison is pending at push. Live write integration and broader namespace qualification remain open. |
+| 4 | Create and change files and directories | **Active.** Linux verified the full private copy across separate guards and the live sparse-resize entry. The live Rust and C positional write passed locally, with its Linux checks pending at push. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Explicit guarded flush and checked release passed on the disposable copy. The injected flush failure prevented release and kept the recovery marker. Admission remains open. |
 | 7 | Deliver Windows and device integration | **Active.** Ordinary copy, flush and release passed, and the native Windows trace identified the sparse resize before the first write. Strict casefold passed refusal and read-only checks. Writable casefold and hardware remain open. |
@@ -177,6 +178,25 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Live positional write guards the file through commit
+
+The stale-handle regression reproduced one write and one flush before the
+previous `apply_pwrite_ino` returned `Stale`. The live path now holds the
+mount operation from generation validation through commit and allocation
+publication, including across multiple journal chunks. It reuses the
+existing chunk and inode planners. Allocation staging preserves the dirty
+marker through the first checkpoint on a clean mount.
+
+The local Rust and C checks cover stale and overlapping operations,
+zero-length writes and a single 5,123-byte C inode write after sparse
+resize. They check two data blocks, original inode generation, full
+readback and clean release. The [compatibility workflow](../.github/workflows/upstream-compat.yml)
+checks the C write and retained 2 MiB and 12 MiB journal controls with
+e2fsprogs in the guest. The [strict copy workflow](../.github/workflows/casefold-copy-reference.yml)
+reruns the casefold refusal and private copy controls. Exact-source VM
+runs are pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/live-inode-write/`.
+
 ### Live sparse resize validates the inode before writing
 
 The regression first ran against the previous implementation. A stale Rust
@@ -193,8 +213,14 @@ test checks the original generation, zero readback and EOF after reopen.
 The [compatibility workflow](../.github/workflows/upstream-compat.yml)
 also compares that C inode resize with a kernel-created sparse file across
 its eight admitted layouts. The existing size-limit comparisons and the
-casefold write-refusal controls still run. The exact-source VM comparisons
-are pending at push. Local evidence is under
+casefold write-refusal controls still run. The
+[compatibility VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49219038849),
+[strict copy VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49219038833)
+and [full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49219038867)
+passed on `5e5c513`. The broader
+[Stage 0 run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49219038863)
+had two jobs stop during VM provisioning before their filesystem checks.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/live-sparse-resize/`.
 
 ### The copy keeps its inode across callback guards
