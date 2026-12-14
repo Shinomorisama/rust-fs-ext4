@@ -1,7 +1,12 @@
 //! Adapted from upstream 3322f7b (#587), exercising Rust and C without newer CLI APIs.
-use fs_ext4::{block_io::FileDevice, capi::*, error::errno::EFBIG, Filesystem};
+use fs_ext4::{
+    block_io::FileDevice,
+    capi::*,
+    error::errno::{EFBIG, ESTALE},
+    Filesystem,
+};
 use fs_ext4_test_support::{assert_e2fsck_clean, guest_kernel_write, oracle};
-use std::{ffi::CString, sync::Arc};
+use std::{ffi::CString, mem::MaybeUninit, sync::Arc};
 
 #[test]
 fn sparse_truncate_matches_linux_size_limits_for_all_eight_layouts() {
@@ -49,6 +54,9 @@ cd "$MNT"
 : > kernel-limit
 : > ours
 : > capi
+: > callback-grow
+: > linux-grow
+truncate -s 5123 linux-grow
 lo=0; hi=$((1 << 50))
 while [ $((hi-lo)) -gt 1 ]; do
   mid=$((lo+(hi-lo)/2))
@@ -93,6 +101,7 @@ echo "kernel-limit=$lo"
                 }
                 let name = CString::new(image.as_str()).unwrap();
                 let path = CString::new("/capi").unwrap();
+                let callback = CString::new("/callback-grow").unwrap();
                 unsafe {
                     let fs = fs_ext4_mount_rw(name.as_ptr());
                     assert!(!fs.is_null());
@@ -108,15 +117,58 @@ echo "kernel-limit=$lo"
                         std::fs::read(&image).unwrap() == before,
                         "C refusal wrote bytes: {tag}"
                     );
+                    let mut attr = MaybeUninit::uninit();
+                    assert_eq!(fs_ext4_stat(fs, callback.as_ptr(), attr.as_mut_ptr()), 0);
+                    let attr = attr.assume_init();
+                    let stale = if attr.generation == 0 { 1 } else { 0 };
+                    let before = std::fs::read(&image).unwrap();
+                    assert_eq!(fs_ext4_truncate_ino(fs, attr.inode, stale, 5123), -1);
+                    assert_eq!(fs_ext4_last_errno(), ESTALE);
+                    assert!(
+                        std::fs::read(&image).unwrap() == before,
+                        "stale resize wrote bytes: {tag}"
+                    );
+                    assert_eq!(
+                        fs_ext4_truncate_ino(fs, attr.inode, attr.generation, 5123),
+                        0
+                    );
+                    let mut resized = MaybeUninit::uninit();
+                    assert_eq!(
+                        fs_ext4_stat_ino(fs, attr.inode, attr.generation, resized.as_mut_ptr()),
+                        0
+                    );
+                    let resized = resized.assume_init();
+                    assert_eq!(
+                        (
+                            resized.inode,
+                            resized.generation,
+                            resized.size,
+                            resized.blocks_512
+                        ),
+                        (attr.inode, attr.generation, 5123, 0)
+                    );
                     fs_ext4_umount(fs);
                 }
                 assert_e2fsck_clean(&image, "Rust/C sparse growth at Linux size limit");
-                let check = guest_kernel_write(&image, &format!("test \"$(stat -c %s \"$MNT/ours\")\" = {max}\ntest \"$(stat -c %s \"$MNT/capi\")\" = {max}\n"));
+                let check = guest_kernel_write(
+                    &image,
+                    &format!(
+                        r#"
+cd "$MNT"
+test "$(stat -c %s ours)" = {max}
+test "$(stat -c %s capi)" = {max}
+test "$(stat -c '%s %b' callback-grow)" = '5123 0'
+cmp callback-grow linux-grow
+echo 'C inode resize matched Linux at 5123 bytes and zero allocated sectors'
+"#
+                    ),
+                );
                 assert!(
                     check.status.success(),
                     "Linux readback {tag}: {}",
                     String::from_utf8_lossy(&check.stderr)
                 );
+                std::fs::write(format!("{image}.callback.txt"), &check.stdout).unwrap();
             }
         }
     }

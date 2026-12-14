@@ -1,4 +1,5 @@
-//! Shared metadata/unlink/rmdir/mkdir/create/link dispatch; other writers need caller exclusion.
+//! Shared operation guard for metadata, namespace and inode resize calls.
+//! Writers outside this dispatch need caller exclusion.
 use super::*;
 use crate::operation::{Health, Operation};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -881,6 +882,37 @@ impl Filesystem {
         context.effect(|| self.commit_block_buffer(buf))
     }
 
+    pub(super) fn guarded_truncate_from(
+        &self,
+        target: impl Into<InodeRef>,
+        new_size: u64,
+    ) -> Result<()> {
+        let mut context = self.chmod_operation()?;
+        self.write_refusal()?;
+        let target = target.into();
+        let (inode, raw) = self.live_inode(target)?;
+        if inode.is_dir() {
+            return Err(Error::IsADirectory);
+        }
+        if !inode.is_file() {
+            return Err(Error::InvalidArgument(
+                "truncate target is not a regular file",
+            ));
+        }
+        if new_size < inode.size {
+            return self.apply_truncate_shrink(target.ino, new_size);
+        }
+        if inode.has_inline_data() {
+            return self.apply_truncate_grow(target.ino, new_size);
+        }
+        if new_size > self.max_file_size(&inode) {
+            return Err(Error::FileTooLarge);
+        }
+        // Equality follows the grow path so it still updates the timestamps.
+        let raw = self.build_sparse_grow_inode(target.ino, &inode, raw, new_size)?;
+        self.commit_metadata_in(&mut context, target.ino, &raw)
+    }
+
     pub(super) fn guarded_setxattr_bytes(
         &self,
         path: &[u8],
@@ -1599,6 +1631,7 @@ mod tests {
     mod removexattr_calls;
     mod rmdir_calls;
     mod setxattr_calls;
+    mod truncate_calls;
     mod unlink_calls;
     mod utimens_calls;
 

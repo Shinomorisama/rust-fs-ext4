@@ -2265,25 +2265,7 @@ impl Filesystem {
     /// drops; a grow is sparse. `Error::IsADirectory` for a directory and
     /// `Error::InvalidArgument` for any other non-regular file.
     pub fn apply_truncate_ino(&self, r: impl Into<InodeRef>, new_size: u64) -> Result<()> {
-        self.refuse_write()?;
-        let r = r.into();
-        let (inode, _) = self.live_inode(r)?;
-        // Truncating a directory frees its blocks and loses `.` and `..`;
-        // POSIX truncate(2) says EISDIR. Symlinks and devices: EINVAL.
-        if inode.is_dir() {
-            return Err(Error::IsADirectory);
-        }
-        if !inode.is_file() {
-            return Err(Error::InvalidArgument(
-                "truncate target is not a regular file",
-            ));
-        }
-        // At equality either works; grow only bumps timestamps.
-        if new_size >= inode.size {
-            self.apply_truncate_grow(r.ino, new_size)
-        } else {
-            self.apply_truncate_shrink(r.ino, new_size)
-        }
+        self.guarded_truncate_from(r, new_size)
     }
 
     /// Largest byte length addressable by this inode's block mapping.
