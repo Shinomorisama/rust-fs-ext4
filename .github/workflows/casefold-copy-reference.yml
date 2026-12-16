@@ -116,6 +116,7 @@ jobs:
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_create_grow_write_checked -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/copy-content-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/copy-content-plan.log
+            grep -Fq "Private checked content write:" tmp/strict-casefold-copy/copy-content-plan.log
             target/debug/examples/casefold_copy_reference --copy-content
             FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_create_grow_write_mtime_checked -- --exact --nocapture \

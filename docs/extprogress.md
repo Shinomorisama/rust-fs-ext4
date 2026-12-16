@@ -12,16 +12,16 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · qualify a content write after private create and resize.**
-Recover the exact-source [private resize result](#a-sparse-resize-after-private-checked-create)
+**Next `do next` · qualify a modification-time update after the private content write.**
+Recover the exact-source [private write result](#a-full-content-write-through-the-private-checked-mount)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing resize evidence as the batch. After it passes,
-reuse the private create and sparse resize in the existing content-copy
-comparison. Stage the 5,123-byte write against the same generation-bound
-inode and verify the two new data blocks and unchanged unrelated ownership
-before committing. Finish and compare the cold alias-first payload and
-filesystem checker report with Linux. Keep public casefold write refusal.
-Stop after the content write result.
+Resolve any failed or missing write evidence as the batch. After it passes,
+reuse the private create, resize and content write in the existing timestamp
+comparison. Under the same guard, change modification time on the same
+generation-bound inode. Verify the staged inode and unchanged ownership,
+then finish and compare the timestamp, preserved access time and exact
+payload with Linux. Keep public casefold write refusal. Stop after the
+timestamp result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -45,7 +45,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | The private checked mount validates the clean strict profile and releases it byte-identically in the Linux VM. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** One guarded empty create passed in the Linux VM. The private create followed by sparse resize passed locally with staged ownership verified. Exact-source resize comparison is pending at push. The ordinary WinFsp copy passed. Broader namespace qualification remains open. |
+| 4 | Create and change files and directories | **Active.** Private create and sparse resize passed in the Linux VM. A 5,123-byte write on the same private mount passed locally with two data blocks and unchanged unrelated ownership. Exact-source content comparison is pending at push. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Explicit guarded flush and checked release passed on the disposable copy. The injected flush failure prevented release and kept the recovery marker. Admission remains open. |
 | 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
@@ -176,6 +176,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### A full content write through the private checked mount
+
+The content-copy comparison reuses the guarded create and sparse resize
+on one private checked mount. The write stages 5,123 bytes against the
+same inode and generation. The two staged data blocks hold the exact
+payload and zero-filled tail. The ownership view assigns only those two
+blocks to the file and preserves all other block claims and inode records.
+The verified buffer commits under the same guard. The journal advances by
+three transactions across create, resize and write, and finish leaves a
+clean image. Public create, truncate and content write still refuse.
+
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+uses the same-run Linux fixture and cold alias-first comparison to check
+the bytes, name, inode, allocation counts and judged checker reports.
+Exact-source content comparison is pending at push. Local evidence is
+under `casefold-evidence/checked-recovery-admission/strict-checked-write/`.
+
 ### A sparse resize after private checked create
 
 The existing create-and-grow comparison uses the private checked mount and
@@ -190,9 +207,10 @@ zero allocated sectors. Public create and truncate still refuse.
 The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 regenerates the fixture and runs the same control, then compares exact
 names, inode identity, sparse data, allocation counts and judged filesystem
-checker reports with the Linux-created copy. Exact-source resize comparison
-is pending at push. Local evidence is under
+checker reports with the Linux-created copy. The comparison, full CI and
+fuzz workflow passed for exact source `9250133`. Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-checked-resize/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49754929927) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49754929927/artifacts/16977648088) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49754929894)
 
 ### One guarded create through the private checked mount
 
