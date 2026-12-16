@@ -12,16 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · qualify one guarded create on the private checked mount.**
-Recover the exact-source [private mount and release result](#the-private-checked-mount-verifies-the-clean-strict-fixture)
+**Next `do next` · qualify a sparse resize after create on the private checked mount.**
+Recover the exact-source [private create result](#one-guarded-create-through-the-private-checked-mount)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing mount evidence as the batch. After it passes,
-use `mount_strict_copy_checked` to open the disposable strict fixture.
-Under one guard, verify the small linear parent and current ownership,
-stage `Copy-Probe.bin`, and verify staged ownership before publication.
-Reuse the checked create commit and confirm one empty inode, alternate
-spelling lookup, duplicate refusal, clean release and Linux readback.
-Keep public casefold write refusal. Stop after the private create result.
+Resolve any failed or missing create evidence as the batch. After it passes,
+use `mount_strict_copy_checked` in the existing create-and-grow comparison.
+Reuse the verified create and resize the same generation-bound inode to
+5,123 bytes under the guard. Check the staged ownership and unchanged
+block allocation, finish, and compare the sparse zeroes and exact name
+with Linux. Keep public casefold write refusal. Stop after the resize result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -42,10 +41,10 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | Stage | Purpose | Current evidence and remaining work |
 |---|---|---|
 | 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
-| 1 | Recognize filesystem and directory policy | **Active.** The private checked mount validates the clean strict profile and releases it byte-identically in the local control. Exact-source VM verification is pending at push. Public casefold writes stay blocked volume-wide. |
+| 1 | Recognize filesystem and directory policy | The private checked mount validates the clean strict profile and releases it byte-identically in the Linux VM. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | Linux verified the private copy, live sparse resize and live positional write. The updated ordinary WinFsp copy passed. Broader namespace qualification remains open. |
+| 4 | Create and change files and directories | **Active.** One guarded empty create passed locally through the private checked mount with current and staged ownership verified. Exact-source comparison is pending at push. The earlier private copy and ordinary WinFsp copy passed. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Explicit guarded flush and checked release passed on the disposable copy. The injected flush failure prevented release and kept the recovery marker. Admission remains open. |
 | 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
@@ -176,6 +175,27 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### One guarded create through the private checked mount
+
+The focused diagnostic opens the independently generated strict fixture
+through `mount_strict_copy_checked`. One operation guard spans parent
+lookup, the bounded current and staged ownership checks, and the existing
+checked create commit. Staging changes no device bytes. The staged view adds
+one empty regular inode with one link and preserves all existing inode
+records and block claims. The commit advances the journal by one transaction
+and alternate-spelling lookup resolves the exact stored name. Planning the
+duplicate returns `AlreadyExists` with zero writes and flushes. The mount
+finishes cleanly and public create still refuses.
+
+On the verified prior VM fixture, the new inode was 1021, all 1,017 ownership
+ranges matched, and the current and staged scans charged 1,029 and 1,030
+reads. The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+repeats the diagnostic on the same-run Linux fixture. The comparison cold
+opens the alias first, matches the Linux-created empty file report, judges
+all five checker passes, and verifies exactly one inode debit and unchanged
+block counts. Exact-source comparison is pending at push. Local evidence
+is under `casefold-evidence/checked-recovery-admission/strict-checked-create/`.
+
 ### The private checked mount verifies the clean strict fixture
 
 `mount_strict_copy_checked` loads and validates metadata on the same
@@ -192,10 +212,11 @@ byte-identically. A recovery-marked fixture, a mismatched allocation count
 and an out-of-profile parent each refuse with zero writes and flushes.
 An injected second marker flush error leaves recovery set and skips
 drop-time cleanup. Public create still refuses on the private mount.
-The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
-repeats the checks on a fresh Linux fixture. Exact-source verification
-is pending at push. Local evidence is under
+The focused Linux VM repeated the checks on a fresh fixture for exact
+source `191b96b`. Checked recovery, upstream compatibility, Stage 0 and
+full CI passed. Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-checked-mount/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49361757668) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49361757668/artifacts/16793999497) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49361757663) · [Stage 0](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49361757602)
 
 ### The clean strict copy needs a checked mount entry
 

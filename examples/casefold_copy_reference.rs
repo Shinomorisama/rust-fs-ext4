@@ -232,6 +232,42 @@ fn compare_driver_content(dir: &Path) {
 }
 
 #[cfg(unix)]
+fn compare_checked_create(dir: &Path) {
+    let phase = "driver-checked-create";
+    let path = dir.join(format!("{phase}.img"));
+    let image = path.to_str().unwrap();
+    let released = fs::read(image).unwrap();
+    let input = fs::read(dir.join("fixture.img")).unwrap();
+    let sb = Superblock::parse(input[1024..2048].to_vec()).unwrap();
+    save(
+        dir,
+        phase,
+        guest_kernel_read(image, &content_guest("empty")),
+    );
+    assert_eq!(
+        fs::read(dir.join(format!("{phase}.json"))).unwrap(),
+        fs::read(dir.join("empty.json")).unwrap()
+    );
+    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, phase);
+    assert_eq!(
+        (blocks, inodes),
+        (sb.free_blocks_count, sb.free_inodes_count - 1)
+    );
+    assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
+    assert!(fs::read(image).unwrap() == released);
+    fs::write(
+        dir.join("checked-create.sha256"),
+        format!(
+            "{}  fixture.img\n{}  {phase}.img\n",
+            sha256_hex(&input),
+            sha256_hex(&released)
+        ),
+    )
+    .unwrap();
+    println!("Linux verifies one empty file after the private checked create and release");
+}
+
+#[cfg(unix)]
 fn recover_driver_content(dir: &Path, published: bool) {
     let (boundary, phase) = if published {
         ("published", "content")
@@ -508,6 +544,7 @@ fn main() {
         Some("--sparse-grow") => return compare_copy_step(&dir, CopyComparison::SparseGrow),
         Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),
         Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),
+        Some("--checked-create") => return compare_checked_create(&dir),
         Some("--create-grow") => return compare_copy_step(&dir, CopyComparison::CreateGrow),
         Some("--copy-content") => return compare_copy_step(&dir, CopyComparison::CreateGrowWrite),
         Some("--copy-timestamp") => {

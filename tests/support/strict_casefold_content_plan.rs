@@ -884,6 +884,117 @@ fn strict_copy_checked_mount_releases_the_clean_fixture() {
     println!("Private strict checked mount verified and released byte-identically; unsupported profiles refused with zero writes and flushes; failed marker flush kept recovery set");
 }
 
+#[test]
+fn strict_copy_checked_mount_creates_one_empty_file() {
+    use crate::fs::STRICT_COPY_OWNERSHIP_LIMITS;
+    use crate::inode_roles::Role;
+    use crate::jbd2::read_checked_recovery_superblock;
+    use crate::ownership::build_in_operation;
+    use std::io::Write;
+
+    const PARENT: &[u8] = b"/fold_small";
+    const NAME: &[u8] = b"Copy-Probe.bin";
+    const ALIAS: &[u8] = b"copy-probe.bin";
+
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
+    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let original = std::fs::read(&fixture).unwrap();
+    let dev = strict_content_device(&original, true);
+    let fs = Filesystem::mount_strict_copy_checked(dev.clone(), PARENT).unwrap();
+    let journal_before = read_checked_recovery_superblock(&fs).unwrap().unwrap();
+    let before = dev.counts();
+    assert!(matches!(
+        fs.apply_create("/fold_small/Copy-Probe.bin", 0o644),
+        Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
+    ));
+
+    let mut context = fs.chmod_operation().unwrap();
+    let stamp = context.operation.stamp().unwrap();
+    let parent = fs.lookup_path_bytes(PARENT).unwrap();
+    let (dir, _) = fs.read_inode_verified(parent).unwrap();
+    let parent_ref = InodeRef::new(parent, dir.generation);
+    assert!(fs.linear_create_data_block(&dir).unwrap().is_some());
+    let current = build_in_operation(
+        &fs,
+        &BlockBuffer::new(fs.sb.block_size()),
+        STRICT_COPY_OWNERSHIP_LIMITS,
+        &context.operation,
+    )
+    .unwrap();
+    let plan = fs.plan_create_at(parent_ref, NAME, 0o644).unwrap();
+    assert!(plan.linear_entry.is_some());
+    let mut staged = build_in_operation(
+        &fs,
+        &plan.buf,
+        STRICT_COPY_OWNERSHIP_LIMITS,
+        &context.operation,
+    )
+    .unwrap();
+    let ino = plan.ino;
+    let index = staged
+        .inodes
+        .binary_search_by_key(&ino, |owner| owner.ino)
+        .unwrap();
+    let child = staged.inodes.remove(index);
+    assert_eq!(
+        (child.role, child.size, child.sectors, child.links),
+        (Role::Regular, 0, 0, 1)
+    );
+    assert_eq!(staged.inodes, current.inodes);
+    assert_eq!(staged.claims, current.claims);
+    assert_eq!(staged.tree_records, current.tree_records);
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], before[1..3]);
+
+    assert_eq!(fs.commit_create_in(&mut context, plan).unwrap(), ino);
+    assert!(matches!(context.operation.check(stamp), Err(Error::Stale)));
+    let (inode, _) = fs.live_inode(InodeRef::new(ino, child.generation)).unwrap();
+    assert!(inode.is_file() && inode.has_extents());
+    assert_eq!((inode.size, inode.blocks, inode.links_count), (0, 0, 1));
+    for name in [ALIAS, NAME] {
+        let entry = fs.lookup_entry_at(parent, name).unwrap();
+        assert_eq!((entry.inode, entry.name.as_slice()), (ino, NAME));
+    }
+    let after = dev.counts();
+    assert!(matches!(
+        fs.plan_create_at(parent_ref, ALIAS, 0o644),
+        Err(Error::AlreadyExists)
+    ));
+    assert_eq!(dev.counts()[1..3], after[1..3]);
+    drop(context);
+
+    let journal_after = read_checked_recovery_superblock(&fs).unwrap().unwrap();
+    assert_eq!(journal_after.start, 0);
+    assert_eq!(
+        journal_after.sequence,
+        journal_before.sequence.wrapping_add(1)
+    );
+    assert_ne!(
+        fs.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    fs.finish().unwrap();
+
+    let released = Superblock::read(dev.as_ref()).unwrap();
+    assert!(released.is_clean());
+    assert_eq!(
+        released.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    assert_eq!(std::fs::read(fixture).unwrap(), original);
+    let output = std::path::Path::new(&output).join("driver-checked-create.img");
+    let mut file = std::fs::File::create_new(output).unwrap();
+    file.write_all(&dev.bytes()).unwrap();
+    file.sync_all().unwrap();
+    println!(
+        "Private checked create: inode {ino}, {} unchanged claims, {} current and {} staged charged reads; duplicate refused with zero writes and flushes",
+        current.claims.len(),
+        current.charged_reads,
+        staged.charged_reads,
+    );
+}
+
 fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {
     Arc::new(Device {
         bytes: Mutex::new(original.to_vec()),
