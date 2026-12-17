@@ -291,7 +291,6 @@ fn strict_casefold_content_mtime_checkpoint() {
 }
 
 enum CheckedCopyStep {
-    ModificationTime,
     FlushAndRelease { fail_flush: bool },
     CallbackGuards,
 }
@@ -308,7 +307,7 @@ fn strict_casefold_create_grow_write_checked() {
 
 #[test]
 fn strict_casefold_create_grow_write_mtime_checked() {
-    strict_casefold_checked_copy(CheckedCopyStep::ModificationTime);
+    strict_copy_checked_mount_step(StrictCopyStep::ModificationTime);
 }
 
 #[test]
@@ -542,12 +541,6 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
     ));
     assert_eq!(dev.counts()[1..3], counts[1..3]);
     let (operations, sectors, name, label) = match step {
-        CheckedCopyStep::ModificationTime => (
-            4,
-            16,
-            "driver-copy-timestamp",
-            "create, grow, write and set modification time",
-        ),
         CheckedCopyStep::FlushAndRelease { fail_flush: false } => {
             (4, 16, "driver-copy-flushed", "flush and finish")
         }
@@ -574,10 +567,7 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             & features::Incompat::RECOVER.bits(),
         0
     );
-    if matches!(
-        step,
-        CheckedCopyStep::FlushAndRelease { .. } | CheckedCopyStep::CallbackGuards
-    ) {
+    {
         let counts = dev.counts();
         let bytes = dev.bytes();
         if failed_flush {
@@ -624,8 +614,6 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             release.unwrap();
             assert_eq!(dev.counts()[1..3], [counts[1] + 2, counts[2] + 3]);
         }
-    } else {
-        fs.finish().unwrap();
     }
 
     dev.writable.store(false, Ordering::SeqCst);
@@ -875,6 +863,7 @@ enum StrictCopyStep {
     Create,
     Resize,
     Write,
+    ModificationTime,
 }
 
 fn strict_copy_checked_mount_step(step: StrictCopyStep) {
@@ -889,22 +878,24 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     const NAME: &[u8] = b"Copy-Probe.bin";
     const ALIAS: &[u8] = b"copy-probe.bin";
     const GROWN_SIZE: u64 = 5123;
+    let update_mtime = matches!(step, StrictCopyStep::ModificationTime);
+    let write_content = matches!(
+        step,
+        StrictCopyStep::Write | StrictCopyStep::ModificationTime
+    );
     let (expected, sectors, transactions, output_name) = match step {
-        StrictCopyStep::Create => (Vec::new(), 0, 1, "driver-checked-create.img"),
-        StrictCopyStep::Resize => (
-            vec![0; GROWN_SIZE as usize],
-            0,
-            2,
-            "driver-create-grown.img",
-        ),
-        StrictCopyStep::Write => (
-            (0..GROWN_SIZE)
+        StrictCopyStep::Create => (Vec::new(), 0, 1, "driver-checked-create"),
+        StrictCopyStep::Resize => (vec![0; GROWN_SIZE as usize], 0, 2, "driver-create-grown"),
+        StrictCopyStep::Write | StrictCopyStep::ModificationTime => {
+            let payload = (0..GROWN_SIZE)
                 .map(|i| ((i * 29 + 7) % 256) as u8)
-                .collect(),
-            16,
-            3,
-            "driver-copy-content.img",
-        ),
+                .collect();
+            if update_mtime {
+                (payload, 16, 4, "driver-copy-timestamp")
+            } else {
+                (payload, 16, 3, "driver-copy-content")
+            }
+        }
     };
 
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
@@ -942,6 +933,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         &context.operation,
     )
     .unwrap();
+    let create_reads = staged.charged_reads;
     let ino = plan.ino;
     let index = staged
         .inodes
@@ -1016,7 +1008,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         );
     }
 
-    if matches!(step, StrictCopyStep::Write) {
+    if write_content {
         let stamp = context.operation.stamp().unwrap();
         let before = dev.counts();
         let sb_before = Superblock::read(dev.as_ref()).unwrap();
@@ -1034,14 +1026,14 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             .iter()
             .all(|&byte| byte == 0));
 
-        let mut written =
+        let written =
             build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
                 .unwrap();
         staged.inodes[index].sectors = sectors;
         assert_eq!(written.inodes, staged.inodes);
         // A contiguous allocation may be represented by one extent.
         let mut blocks = Vec::new();
-        written.claims.retain(|claim| {
+        let existing_claims = written.claims.iter().filter(|claim| {
             let Owner::Inode {
                 ino: owner,
                 generation,
@@ -1067,9 +1059,12 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             );
             false
         });
+        assert!(
+            existing_claims.eq(staged.claims.iter()),
+            "write changed existing block claims"
+        );
         blocks.sort_unstable();
         assert_eq!(blocks, [(0, first), (1, second)]);
-        assert_eq!(written.claims, staged.claims);
 
         context.operation.check(stamp).unwrap();
         assert_eq!(dev.counts()[1..3], before[1..3]);
@@ -1084,7 +1079,44 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         assert_eq!((alias.inode, alias.name.as_slice()), (ino, NAME));
         println!(
             "Private checked content write: inode {ino} generation {}, size {size}, sectors {sectors}, two new data blocks, {} unchanged claims, {} staged charged reads",
-            child.generation, written.claims.len(), written.charged_reads,
+            child.generation, staged.claims.len(), written.charged_reads,
+        );
+        staged = written;
+    }
+
+    let mut atime_before = None;
+    if update_mtime {
+        let stamp = context.operation.stamp().unwrap();
+        let counts = dev.counts();
+        let (inode, raw) = fs.live_inode(child_ref).unwrap();
+        let atime = (inode.atime, inode.atime_nsec);
+        let updated = strict_copy_mtime_plan(&fs, child_ref, &raw);
+        let mut buf = BlockBuffer::new(fs.sb.block_size());
+        fs.buffer_write_inode(&mut buf, ino, &updated).unwrap();
+        let (table, _) = bgd::locate_inode(&fs.sb, &fs.groups, ino).unwrap();
+        assert_eq!(buf.dirty.keys().copied().collect::<Vec<_>>(), [table]);
+        let (inode, raw) = fs.buffered_inode_verified(&buf, ino).unwrap();
+        assert_eq!(raw, updated);
+        assert_eq!((inode.mtime, inode.mtime_nsec), STRICT_COPY_MTIME);
+        assert_eq!((inode.atime, inode.atime_nsec), atime);
+        let timestamped =
+            build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
+                .unwrap();
+        assert_eq!(timestamped.inodes, staged.inodes);
+        assert_eq!(timestamped.claims, staged.claims);
+        assert_eq!(timestamped.tree_records, staged.tree_records);
+        context.operation.check(stamp).unwrap();
+        assert_eq!(dev.counts()[1..3], counts[1..3]);
+        fs.check_chmod_context(&context).unwrap();
+        fs.commit_guarded_buffer(&mut context, buf).unwrap();
+        assert!(matches!(context.operation.check(stamp), Err(Error::Stale)));
+        assert_eq!(dev.counts()[1..3], [counts[1] + 7, counts[2] + 4]);
+        assert_eq!(fs.live_inode(child_ref).unwrap().1, updated);
+        atime_before = Some(atime);
+        let (seconds, nanos) = STRICT_COPY_MTIME;
+        println!(
+            "Private checked modification time: inode {ino} generation {}, mtime {seconds}.{nanos:09}, atime preserved, {} unchanged claims, {} staged charged reads",
+            child.generation, timestamped.claims.len(), timestamped.charged_reads,
         );
     }
     drop(context);
@@ -1094,9 +1126,16 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         fs.apply_truncate_ino(child_ref, GROWN_SIZE + 1),
         Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
     ));
-    if matches!(step, StrictCopyStep::Write) {
+    if write_content {
         assert!(matches!(
             fs.apply_pwrite_ino(child_ref, 0, &expected),
+            Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
+        ));
+    }
+    if update_mtime {
+        let (seconds, nanos) = STRICT_COPY_MTIME;
+        assert!(matches!(
+            fs.apply_utimens_ino(child_ref, 0, crate::fs::UTIME_OMIT, seconds, nanos),
             Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
         ));
     }
@@ -1132,15 +1171,31 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     assert_eq!(bytes[..size], expected);
     assert_eq!(bytes[size], 0xff);
     assert_eq!(std::fs::read(fixture).unwrap(), original);
-    let output = std::path::Path::new(&output).join(output_name);
-    let mut file = std::fs::File::create_new(output).unwrap();
+    let output = std::path::Path::new(&output);
+    if let Some((seconds, nanos)) = atime_before {
+        assert_eq!(
+            (released_inode.mtime, released_inode.mtime_nsec),
+            STRICT_COPY_MTIME
+        );
+        assert_eq!(
+            (released_inode.atime, released_inode.atime_nsec),
+            (seconds, nanos)
+        );
+        let atime_ns = seconds * 1_000_000_000 + i64::from(nanos);
+        std::fs::write(
+            output.join(format!("{output_name}-before.json")),
+            format!("{{\"atime_ns\":{atime_ns}}}\n"),
+        )
+        .unwrap();
+    }
+    let mut file = std::fs::File::create_new(output.join(format!("{output_name}.img"))).unwrap();
     file.write_all(&dev.bytes()).unwrap();
     file.sync_all().unwrap();
     println!(
         "Private checked create: inode {ino}, {} unchanged claims, {} current and {} staged charged reads; duplicate refused with zero writes and flushes",
         current.claims.len(),
         current.charged_reads,
-        staged.charged_reads,
+        create_reads,
     );
 }
 

@@ -12,16 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · qualify a modification-time update after the private content write.**
-Recover the exact-source [private write result](#a-full-content-write-through-the-private-checked-mount)
+**Next `do next` · qualify explicit flush and release after the private copy.**
+Recover the exact-source [private timestamp result](#a-modification-time-update-through-the-private-checked-mount)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing write evidence as the batch. After it passes,
-reuse the private create, resize and content write in the existing timestamp
-comparison. Under the same guard, change modification time on the same
-generation-bound inode. Verify the staged inode and unchanged ownership,
-then finish and compare the timestamp, preserved access time and exact
-payload with Linux. Keep public casefold write refusal. Stop after the
-timestamp result.
+Resolve any failed or missing timestamp evidence as the batch. After it passes,
+reuse the private create, resize, write and timestamp sequence in the
+existing flush-and-release comparison. Verify that a successful flush
+permits clean finish and Linux readback. Repeat with the injected flush
+failure and require refused finish, preserved recovery markers and no
+cleanup writes. Keep public casefold write refusal. Stop after this result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -45,7 +44,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | The private checked mount validates the clean strict profile and releases it byte-identically in the Linux VM. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** Private create and sparse resize passed in the Linux VM. A 5,123-byte write on the same private mount passed locally with two data blocks and unchanged unrelated ownership. Exact-source content comparison is pending at push. Broader namespace qualification remains open. |
+| 4 | Create and change files and directories | **Active.** Private create, sparse resize and the 5,123-byte write passed in the Linux VM. The modification-time update passed locally with unchanged ownership and preserved access time. Exact-source timestamp comparison is pending at push. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Explicit guarded flush and checked release passed on the disposable copy. The injected flush failure prevented release and kept the recovery marker. Admission remains open. |
 | 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
@@ -176,6 +175,24 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### A modification-time update through the private checked mount
+
+The existing copy-and-timestamp comparison reuses private create, sparse
+resize and the 5,123-byte write under one guard. It stages the
+modification-time update on the same inode and generation. The inode
+changes only modification time, change time and checksum bytes. All inode
+ownership records and data block claims match the committed write.
+The timestamp commits the checked inode-table block, advances the journal
+by one transaction and leaves access time intact. After clean finish, the
+fixture reopens with the exact payload and both expected timestamps.
+Public timestamp changes still refuse.
+
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+compares cold alias-first lookup, payload, modification time, individually
+preserved access times, allocation counts and judged checker reports.
+Exact-source timestamp comparison is pending at push. Local evidence is
+under `casefold-evidence/checked-recovery-admission/strict-checked-mtime/`.
+
 ### A full content write through the private checked mount
 
 The content-copy comparison reuses the guarded create and sparse resize
@@ -190,8 +207,9 @@ clean image. Public create, truncate and content write still refuse.
 The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 uses the same-run Linux fixture and cold alias-first comparison to check
 the bytes, name, inode, allocation counts and judged checker reports.
-Exact-source content comparison is pending at push. Local evidence is
+The comparison and full CI passed for exact source `d46150b`. Local evidence is
 under `casefold-evidence/checked-recovery-admission/strict-checked-write/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49890665809) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49890665809/artifacts/17044200570) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49890665714)
 
 ### A sparse resize after private checked create
 
