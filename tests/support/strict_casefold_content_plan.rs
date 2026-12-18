@@ -290,11 +290,6 @@ fn strict_casefold_content_mtime_checkpoint() {
     println!("inode={ino} mtime={seconds}.{nanos:09} only inode-table block {inode_block} source writes=0 flushes=0");
 }
 
-enum CheckedCopyStep {
-    FlushAndRelease { fail_flush: bool },
-    CallbackGuards,
-}
-
 #[test]
 fn strict_casefold_create_then_grow_checked() {
     strict_copy_checked_mount_step(StrictCopyStep::Resize);
@@ -312,26 +307,16 @@ fn strict_casefold_create_grow_write_mtime_checked() {
 
 #[test]
 fn strict_casefold_copy_flush_and_release_checked() {
-    strict_casefold_checked_copy(CheckedCopyStep::FlushAndRelease { fail_flush: false });
-    strict_casefold_checked_copy(CheckedCopyStep::FlushAndRelease { fail_flush: true });
-}
-
-#[test]
-fn strict_casefold_copy_separate_callback_guards() {
-    strict_casefold_checked_copy(CheckedCopyStep::CallbackGuards);
+    strict_copy_checked_mount_step(StrictCopyStep::FlushAndRelease { fail_flush: false });
+    strict_copy_checked_mount_step(StrictCopyStep::FlushAndRelease { fail_flush: true });
 }
 
 fn strict_copy_next_guard<'a>(
     fs: &'a Filesystem,
     context: MountOperation<'a>,
-    separate_callbacks: bool,
 ) -> MountOperation<'a> {
-    if separate_callbacks {
-        drop(context);
-        fs.chmod_operation().unwrap()
-    } else {
-        context
-    }
+    drop(context);
+    fs.chmod_operation().unwrap()
 }
 
 fn strict_copy_stage_write(
@@ -345,7 +330,8 @@ fn strict_copy_stage_write(
     fs.stage_pwrite_chunk(handle.ino, inode, raw, 0, payload.len() as u64, payload)
 }
 
-fn strict_casefold_checked_copy(step: CheckedCopyStep) {
+#[test]
+fn strict_casefold_copy_separate_callback_guards() {
     use crate::jbd2::read_checked_recovery_superblock;
     use crate::journal_writer::JournalWriter;
     use std::io::Write;
@@ -353,8 +339,6 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
     const NAME: &[u8] = b"Copy-Probe.bin";
     const ALIAS: &[u8] = b"copy-probe.bin";
     const SIZE: u64 = 5123;
-    let separate_callbacks = matches!(step, CheckedCopyStep::CallbackGuards);
-    let failed_flush = matches!(step, CheckedCopyStep::FlushAndRelease { fail_flush: true });
     let payload: Vec<_> = (0..SIZE).map(|i| ((i * 29 + 7) % 256) as u8).collect();
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
         .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
@@ -435,7 +419,7 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
         ));
         assert_eq!(dev.counts()[1..3], after_create[1..3]);
 
-        context = strict_copy_next_guard(&fs, context, separate_callbacks);
+        context = strict_copy_next_guard(&fs, context);
         let before_resize = context.operation.stamp().unwrap();
         let (inode, raw) = fs.live_inode(child).unwrap();
         let resized = fs
@@ -454,8 +438,8 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
         assert_eq!((after.size, after.blocks, after.links_count), (SIZE, 0, 1));
         assert_eq!(after.block, inode.block);
         {
-            context = strict_copy_next_guard(&fs, context, separate_callbacks);
-            if separate_callbacks {
+            context = strict_copy_next_guard(&fs, context);
+            {
                 let stamp = context.operation.stamp().unwrap();
                 let counts = dev.counts();
                 let image = dev.bytes();
@@ -468,7 +452,7 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
                 assert_eq!(dev.counts()[1..3], counts[1..3]);
                 assert!(dev.bytes() == image);
                 println!("stale write handle for inode {} refused before commit with zero writes and flushes", child.ino);
-                context = strict_copy_next_guard(&fs, context, separate_callbacks);
+                context = strict_copy_next_guard(&fs, context);
             }
             let before_write = context.operation.stamp().unwrap();
             let counts = dev.counts();
@@ -500,7 +484,7 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             assert_eq!(updated.free_blocks_count + 2, sb.free_blocks_count);
             assert_eq!(updated.free_inodes_count, sb.free_inodes_count);
 
-            context = strict_copy_next_guard(&fs, context, separate_callbacks);
+            context = strict_copy_next_guard(&fs, context);
             let before_mtime = context.operation.stamp().unwrap();
             let counts = dev.counts();
             let (written, raw_written) = fs.live_inode(child).unwrap();
@@ -540,81 +524,18 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
             .unwrap_err()
     ));
     assert_eq!(dev.counts()[1..3], counts[1..3]);
-    let (operations, sectors, name, label) = match step {
-        CheckedCopyStep::FlushAndRelease { fail_flush: false } => {
-            (4, 16, "driver-copy-flushed", "flush and finish")
-        }
-        CheckedCopyStep::FlushAndRelease { fail_flush: true } => (
-            4,
-            16,
-            "driver-copy-flush-failed",
-            "flush failure and refused finish",
-        ),
-        CheckedCopyStep::CallbackGuards => (
-            4,
-            16,
-            "driver-copy-callbacks",
-            "separate callback guards completed",
-        ),
-    };
+    let name = "driver-copy-callbacks";
     let live_journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
     assert_eq!(
         (live_journal.sequence, live_journal.start),
-        (before.sequence.wrapping_add(operations), 0)
+        (before.sequence.wrapping_add(4), 0)
     );
     assert_ne!(
         Superblock::read(dev.as_ref()).unwrap().feature_incompat
             & features::Incompat::RECOVER.bits(),
         0
     );
-    {
-        let counts = dev.counts();
-        let bytes = dev.bytes();
-        if failed_flush {
-            dev.fail_flush.store(counts[2] + 1, Ordering::SeqCst);
-        }
-        let mut context = fs.chmod_operation().unwrap();
-        let flush = context.effect(|| fs.flush());
-        if failed_flush {
-            assert!(
-                matches!(flush, Err(Error::Io(error)) if error.to_string() == "injected flush failure")
-            );
-            assert_eq!(context.operation.status().health, Health::Faulted);
-            assert!(fs.operation_failed.load(Ordering::SeqCst));
-        } else {
-            flush.unwrap();
-            assert_eq!(context.operation.status().health, Health::Healthy);
-        }
-        assert_eq!(dev.counts()[1..3], [counts[1], counts[2] + 1]);
-        assert!(dev.bytes() == bytes);
-        let after_flush = read_checked_recovery_superblock(&fs).unwrap().unwrap();
-        assert_eq!(
-            (after_flush.sequence, after_flush.start),
-            (live_journal.sequence, 0)
-        );
-        assert_ne!(
-            Superblock::read(dev.as_ref()).unwrap().feature_incompat
-                & features::Incompat::RECOVER.bits(),
-            0
-        );
-        drop(context);
-
-        let counts = dev.counts();
-        let release = fs.finish();
-        if failed_flush {
-            assert!(matches!(
-                release,
-                Err(Error::Corrupt(
-                    "private operation failed; reopen for recovery"
-                ))
-            ));
-            assert_eq!(dev.counts()[1..3], counts[1..3]);
-            assert!(dev.bytes() == bytes);
-        } else {
-            release.unwrap();
-            assert_eq!(dev.counts()[1..3], [counts[1] + 2, counts[2] + 3]);
-        }
-    }
+    strict_copy_flush_and_finish(fs, &dev, live_journal.sequence, false);
 
     dev.writable.store(false, Ordering::SeqCst);
     let reopened = Filesystem::mount_lazy(dev.clone()).unwrap();
@@ -622,14 +543,14 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
         .unwrap()
         .unwrap();
     assert!(journal.is_clean());
-    assert_eq!(reopened.sb.is_clean(), !failed_flush);
+    assert!(reopened.sb.is_clean());
     assert_eq!(
-        reopened.sb.feature_incompat & features::Incompat::RECOVER.bits() != 0,
-        failed_flush
+        reopened.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
     );
     assert_eq!(journal.sequence, live_journal.sequence);
     let (child, _) = reopened.live_inode(child_ref).unwrap();
-    assert_eq!((child.size, child.blocks), (SIZE, sectors));
+    assert_eq!((child.size, child.blocks), (SIZE, 16));
     let (seconds, nanos) = atime_before;
     assert_eq!((child.mtime, child.mtime_nsec), STRICT_COPY_MTIME);
     assert_eq!((child.atime, child.atime_nsec), (seconds, nanos));
@@ -643,7 +564,54 @@ fn strict_casefold_checked_copy(step: CheckedCopyStep) {
     file.write_all(&dev.bytes()).unwrap();
     file.sync_all().unwrap();
     assert!(std::fs::read(fixture).unwrap() == original);
-    println!("{label} inode={} generation={} size={SIZE} sectors={sectors} journal sequence {} -> {} cursor {}", child_ref.ino, child.generation, before.sequence, journal.sequence, journal.start);
+    println!("separate callback guards completed inode={} generation={} size={SIZE} sectors=16 journal sequence {} -> {} cursor {}", child_ref.ino, child.generation, before.sequence, journal.sequence, journal.start);
+}
+
+fn strict_copy_flush_and_finish(fs: Filesystem, dev: &Device, sequence: u32, failed_flush: bool) {
+    use crate::jbd2::read_checked_recovery_superblock;
+
+    let counts = dev.counts();
+    let bytes = dev.bytes();
+    if failed_flush {
+        dev.fail_flush.store(counts[2] + 1, Ordering::SeqCst);
+    }
+    let mut context = fs.chmod_operation().unwrap();
+    let flush = context.effect(|| fs.flush());
+    if failed_flush {
+        assert!(
+            matches!(flush, Err(Error::Io(error)) if error.to_string() == "injected flush failure")
+        );
+        assert_eq!(context.operation.status().health, Health::Faulted);
+        assert!(fs.operation_failed.load(Ordering::SeqCst));
+    } else {
+        flush.unwrap();
+        assert_eq!(context.operation.status().health, Health::Healthy);
+    }
+    assert_eq!(dev.counts()[1..3], [counts[1], counts[2] + 1]);
+    assert!(dev.bytes() == bytes);
+    let after_flush = read_checked_recovery_superblock(&fs).unwrap().unwrap();
+    assert_eq!((after_flush.sequence, after_flush.start), (sequence, 0));
+    assert_ne!(
+        Superblock::read(dev).unwrap().feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    drop(context);
+
+    let counts = dev.counts();
+    let release = fs.finish();
+    if failed_flush {
+        assert!(matches!(
+            release,
+            Err(Error::Corrupt(
+                "private operation failed; reopen for recovery"
+            ))
+        ));
+        assert_eq!(dev.counts()[1..3], counts[1..3]);
+        assert!(dev.bytes() == bytes);
+    } else {
+        release.unwrap();
+        assert_eq!(dev.counts()[1..3], [counts[1] + 2, counts[2] + 3]);
+    }
 }
 
 fn plan_strict_content_grow(
@@ -864,6 +832,7 @@ enum StrictCopyStep {
     Resize,
     Write,
     ModificationTime,
+    FlushAndRelease { fail_flush: bool },
 }
 
 fn strict_copy_checked_mount_step(step: StrictCopyStep) {
@@ -878,24 +847,28 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     const NAME: &[u8] = b"Copy-Probe.bin";
     const ALIAS: &[u8] = b"copy-probe.bin";
     const GROWN_SIZE: u64 = 5123;
-    let update_mtime = matches!(step, StrictCopyStep::ModificationTime);
-    let write_content = matches!(
+    let (transactions, output_name) = match step {
+        StrictCopyStep::Create => (1, "driver-checked-create"),
+        StrictCopyStep::Resize => (2, "driver-create-grown"),
+        StrictCopyStep::Write => (3, "driver-copy-content"),
+        StrictCopyStep::ModificationTime => (4, "driver-copy-timestamp"),
+        StrictCopyStep::FlushAndRelease { fail_flush: false } => (4, "driver-copy-flushed"),
+        StrictCopyStep::FlushAndRelease { fail_flush: true } => (4, "driver-copy-flush-failed"),
+    };
+    let update_mtime = matches!(
         step,
-        StrictCopyStep::Write | StrictCopyStep::ModificationTime
+        StrictCopyStep::ModificationTime | StrictCopyStep::FlushAndRelease { .. }
     );
-    let (expected, sectors, transactions, output_name) = match step {
-        StrictCopyStep::Create => (Vec::new(), 0, 1, "driver-checked-create"),
-        StrictCopyStep::Resize => (vec![0; GROWN_SIZE as usize], 0, 2, "driver-create-grown"),
-        StrictCopyStep::Write | StrictCopyStep::ModificationTime => {
-            let payload = (0..GROWN_SIZE)
+    let write_content = matches!(step, StrictCopyStep::Write) || update_mtime;
+    let (expected, sectors) = match step {
+        StrictCopyStep::Create => (Vec::new(), 0),
+        StrictCopyStep::Resize => (vec![0; GROWN_SIZE as usize], 0),
+        _ => (
+            (0..GROWN_SIZE)
                 .map(|i| ((i * 29 + 7) % 256) as u8)
-                .collect();
-            if update_mtime {
-                (payload, 16, 4, "driver-copy-timestamp")
-            } else {
-                (payload, 16, 3, "driver-copy-content")
-            }
-        }
+                .collect(),
+            16,
+        ),
     };
 
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
@@ -1150,16 +1123,30 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         fs.sb.feature_incompat & features::Incompat::RECOVER.bits(),
         0
     );
-    fs.finish().unwrap();
-
+    let failed_flush = if let StrictCopyStep::FlushAndRelease { fail_flush } = step {
+        strict_copy_flush_and_finish(fs, &dev, journal_after.sequence, fail_flush);
+        fail_flush
+    } else {
+        fs.finish().unwrap();
+        false
+    };
     let released = Superblock::read(dev.as_ref()).unwrap();
-    assert!(released.is_clean());
+    assert_eq!(released.is_clean(), !failed_flush);
     assert_eq!(
-        released.feature_incompat & features::Incompat::RECOVER.bits(),
-        0
+        released.feature_incompat & features::Incompat::RECOVER.bits() != 0,
+        failed_flush
     );
     dev.writable.store(false, Ordering::SeqCst);
     let reopened = Filesystem::mount_lazy(dev.clone()).unwrap();
+    let journal = read_checked_recovery_superblock(&reopened)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (journal.sequence, journal.start),
+        (journal_after.sequence, 0)
+    );
+    let alias = reopened.lookup_entry_at(parent, ALIAS).unwrap();
+    assert_eq!((alias.inode, alias.name.as_slice()), (ino, NAME));
     let (released_inode, _) = reopened.live_inode(child_ref).unwrap();
     let size = expected.len();
     assert_eq!(
@@ -1197,6 +1184,15 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         current.charged_reads,
         create_reads,
     );
+    match step {
+        StrictCopyStep::FlushAndRelease { fail_flush: false } => {
+            println!("Private checked flush and release: flush preserved journal state and clean finish passed");
+        }
+        StrictCopyStep::FlushAndRelease { fail_flush: true } => {
+            println!("Private checked flush failure: finish refused, recovery marker retained, zero cleanup writes and flushes");
+        }
+        _ => {}
+    }
 }
 
 fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {

@@ -128,6 +128,8 @@ jobs:
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_copy_flush_and_release_checked -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/copy-release-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/copy-release-plan.log
+            grep -Fxq "Private checked flush and release: flush preserved journal state and clean finish passed" tmp/strict-casefold-copy/copy-release-plan.log
+            grep -Fxq "Private checked flush failure: finish refused, recovery marker retained, zero cleanup writes and flushes" tmp/strict-casefold-copy/copy-release-plan.log
             target/debug/examples/casefold_copy_reference --copy-release
             FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_copy_separate_callback_guards -- --exact --nocapture \

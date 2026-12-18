@@ -12,15 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · qualify explicit flush and release after the private copy.**
-Recover the exact-source [private timestamp result](#a-modification-time-update-through-the-private-checked-mount)
+**Next `do next` · qualify separate callback guards on the private mount.**
+Recover the exact-source [private release result](#explicit-flush-and-release-after-the-private-checked-copy)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing timestamp evidence as the batch. After it passes,
-reuse the private create, resize, write and timestamp sequence in the
-existing flush-and-release comparison. Verify that a successful flush
-permits clean finish and Linux readback. Repeat with the injected flush
-failure and require refused finish, preserved recovery markers and no
-cleanup writes. Keep public casefold write refusal. Stop after this result.
+Resolve any failed or missing release evidence as the batch. After it passes,
+reuse the private copy sequence with a fresh operation guard for each
+callback. Carry the same inode and generation across create, resize, write,
+timestamp and flush. Retain the stale-generation refusal with zero writes
+and flushes. Finish and verify the cold Linux alias and payload. Keep public
+casefold write refusal. Stop after the separate-callback result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -44,9 +44,9 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | The private checked mount validates the clean strict profile and releases it byte-identically in the Linux VM. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
-| 4 | Create and change files and directories | **Active.** Private create, sparse resize and the 5,123-byte write passed in the Linux VM. The modification-time update passed locally with unchanged ownership and preserved access time. Exact-source timestamp comparison is pending at push. Broader namespace qualification remains open. |
+| 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | Linux verified both sides of journal publication for the empty create and first 4 KiB content write. Explicit guarded flush and checked release passed on the disposable copy. The injected flush failure prevented release and kept the recovery marker. Admission remains open. |
+| 6 | Recover interruptions and admit writes safely | **Active.** Explicit flush and clean finish after the full private copy passed locally. A failed flush refused finish and retained the recovery marker with no cleanup writes. Exact-source Linux release comparison is pending at push. Admission remains open. |
 | 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
 
 ## Route to a working card
@@ -175,6 +175,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Explicit flush and release after the private checked copy
+
+The flush-and-release comparison now starts with the private checked mount
+and reuses guarded create, resize, write and modification time. On success,
+the explicit flush changes no image bytes or journal cursor. Finish restores
+the clean filesystem markers and cold readback preserves the payload, name
+and timestamps. An injected flush failure faults the operation and leaves
+the image byte-identical to the pre-flush state. Finish then returns an
+error with zero additional writes or flushes, preserving both the dirty
+state and the recovery marker. The journal cursor remains zero.
+
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+retains both disposable images and checks the successful release against
+the cold Linux reference. Exact-source release comparison is pending at
+push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-checked-release/`.
+
 ### A modification-time update through the private checked mount
 
 The existing copy-and-timestamp comparison reuses private create, sparse
@@ -190,8 +207,11 @@ Public timestamp changes still refuse.
 The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 compares cold alias-first lookup, payload, modification time, individually
 preserved access times, allocation counts and judged checker reports.
-Exact-source timestamp comparison is pending at push. Local evidence is
+The exact-source comparison passed for `8cfd87f`. Full CI ended when
+Vagrant reported that the guest was unavailable for SSH during the test
+suite. The fuzz workflow passed. Local evidence is
 under `casefold-evidence/checked-recovery-admission/strict-checked-mtime/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49984691658) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49984691658/artifacts/17084701535) · [Guest logs](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49984691655/artifacts/17086738934)
 
 ### A full content write through the private checked mount
 
