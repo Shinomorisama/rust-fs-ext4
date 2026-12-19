@@ -301,6 +301,11 @@ fn strict_casefold_create_grow_write_checked() {
 }
 
 #[test]
+fn strict_casefold_failed_checked_write_keeps_pre_write_ownership() {
+    strict_copy_checked_mount_step(StrictCopyStep::FailedWrite);
+}
+
+#[test]
 fn strict_casefold_create_grow_write_mtime_checked() {
     strict_copy_checked_mount_step(StrictCopyStep::ModificationTime);
 }
@@ -608,6 +613,7 @@ enum StrictCopyStep {
     Create,
     Resize,
     Write,
+    FailedWrite,
     ModificationTime,
     FlushAndRelease { fail_flush: bool },
     CallbackGuards,
@@ -627,6 +633,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         StrictCopyStep::Create => (1, "driver-checked-create"),
         StrictCopyStep::Resize => (2, "driver-create-grown"),
         StrictCopyStep::Write => (3, "driver-copy-content"),
+        StrictCopyStep::FailedWrite => (2, "driver-failed-checked-write"),
         StrictCopyStep::ModificationTime => (4, "driver-copy-timestamp"),
         StrictCopyStep::FlushAndRelease { fail_flush: false } => (4, "driver-copy-flushed"),
         StrictCopyStep::FlushAndRelease { fail_flush: true } => (4, "driver-copy-flush-failed"),
@@ -639,8 +646,9 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             | StrictCopyStep::FlushAndRelease { .. }
             | StrictCopyStep::CallbackGuards
     );
-    let write_content = matches!(step, StrictCopyStep::Write) || update_mtime;
-    let check_committed = matches!(step, StrictCopyStep::Write);
+    let fail_write = matches!(step, StrictCopyStep::FailedWrite);
+    let write_content = matches!(step, StrictCopyStep::Write) || fail_write || update_mtime;
+    let check_committed = matches!(step, StrictCopyStep::Write) || fail_write;
     let (expected, sectors) = match step {
         StrictCopyStep::Create => (Vec::new(), 0),
         StrictCopyStep::Resize => (vec![0; GROWN_SIZE as usize], 0),
@@ -858,7 +866,60 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         context.operation.check(view_stamp).unwrap();
         assert_eq!(dev.counts()[1..3], before[1..3]);
         fs.check_chmod_context(&context).unwrap();
-        fs.commit_guarded_buffer(&mut context, buf).unwrap();
+        let interrupted = fail_write.then(|| {
+            let epoch = context.operation.status().epoch;
+            let image = dev.bytes();
+            // One descriptor and one commit record surround the staged blocks.
+            // This device writes the bytes and then fails the callback.
+            let log_writes = buf.dirty.len() + 2;
+            dev.fail_write
+                .store(before[1] + log_writes, Ordering::SeqCst);
+            (epoch, image, log_writes)
+        });
+        let commit = fs.commit_guarded_buffer(&mut context, buf);
+        if let Some((epoch, pre_write, log_writes)) = interrupted {
+            assert!(
+                matches!(commit, Err(Error::Io(error)) if error.to_string() == "injected write failure")
+            );
+            let status = context.operation.status();
+            assert_eq!(status.health, Health::Faulted);
+            assert_eq!(status.epoch, epoch + 1);
+            assert!(matches!(
+                context.operation.check(view_stamp),
+                Err(Error::Corrupt("operation control faulted"))
+            ));
+            assert_eq!(dev.counts()[1..3], [before[1] + log_writes, before[2]]);
+            assert_eq!(current.inodes[index].sectors, 0);
+            assert_eq!(current.claims.len(), unchanged_claims);
+            drop(context);
+            assert!(matches!(
+                fs.try_enter_operation(),
+                Err(Error::Corrupt("operation control faulted"))
+            ));
+            assert!(matches!(fs.chmod_operation(), Err(Error::ReadOnly)));
+            let counts = dev.counts();
+            assert!(matches!(
+                fs.finish(),
+                Err(Error::Corrupt(
+                    "private operation failed; reopen for recovery"
+                ))
+            ));
+            assert_eq!(dev.counts()[1..3], counts[1..3]);
+            let failed = strict_copy_verify_failed_write(
+                &dev,
+                &pre_write,
+                journal_before.sequence.wrapping_add(transactions),
+                log_writes,
+            );
+            assert_eq!(std::fs::read(fixture).unwrap(), original);
+            let output = std::path::Path::new(&output).join(format!("{output_name}.img"));
+            let mut image = std::fs::File::create_new(output).unwrap();
+            image.write_all(&failed).unwrap();
+            image.sync_all().unwrap();
+            println!("Strict ownership failed write: old stamp invalidated, prediction unpublished, cursor 0, recovery marker retained, zero finish writes or flushes");
+            return;
+        }
+        commit.unwrap();
         assert!(matches!(
             context.operation.check(view_stamp),
             Err(Error::Stale)
@@ -1040,6 +1101,57 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         }
         _ => {}
     }
+}
+
+fn strict_copy_verify_failed_write(
+    dev: &Arc<Device>,
+    pre_write: &[u8],
+    sequence: u32,
+    log_writes: usize,
+) -> Vec<u8> {
+    use crate::jbd2::{journal_block_to_physical, read_checked_recovery_superblock};
+
+    dev.writable.store(false, Ordering::SeqCst);
+    let reopened = Filesystem::mount_lazy(dev.clone()).unwrap();
+    assert!(!reopened.sb.is_clean());
+    assert_ne!(
+        reopened.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    let journal = read_checked_recovery_superblock(&reopened)
+        .unwrap()
+        .unwrap();
+    assert_eq!((journal.sequence, journal.start), (sequence, 0));
+
+    // The failed write may leave bytes in the journal. Compare all other blocks.
+    let (inode, _) = reopened
+        .read_inode_verified(reopened.sb.journal_inode)
+        .unwrap();
+    let journal_blocks: Vec<_> = (1..=log_writes)
+        .map(|block| {
+            journal_block_to_physical(&reopened, &inode, block as u64)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let failed = dev.bytes();
+    let block_size = reopened.sb.block_size() as usize;
+    let mut changes = 0;
+    for (block, (before, after)) in pre_write
+        .chunks_exact(block_size)
+        .zip(failed.chunks_exact(block_size))
+        .enumerate()
+    {
+        if before != after {
+            assert!(
+                journal_blocks.contains(&(block as u64)),
+                "changed block outside unpublished log: {block}"
+            );
+            changes += 1;
+        }
+    }
+    assert!(changes > 0);
+    failed
 }
 
 fn strict_copy_check_predicted_inode(

@@ -300,11 +300,33 @@ fn compare_checked_create(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn recover_driver_content(dir: &Path, published: bool) {
-    let (boundary, phase) = if published {
-        ("published", "content")
-    } else {
-        ("unpublished", "empty")
+enum ContentRecovery {
+    Unpublished,
+    Published,
+    FailedCheckedWrite,
+}
+
+#[cfg(unix)]
+fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
+    let (boundary, phase, reference, verdict) = match recovery {
+        ContentRecovery::Unpublished => (
+            "unpublished",
+            "empty",
+            "empty",
+            "Linux keeps the file empty after an unpublished content transaction",
+        ),
+        ContentRecovery::Published => (
+            "published",
+            "content",
+            "content",
+            "Linux recovers the full payload after a published content transaction",
+        ),
+        ContentRecovery::FailedCheckedWrite => (
+            "failed-checked-write",
+            "grown",
+            "linux-create-grown",
+            "Linux preserves the sparse file after a failed checked write before publication",
+        ),
     };
     let interrupted = dir.join(format!("driver-{boundary}.img"));
     let recovered = dir.join(format!("recovered-{phase}.img"));
@@ -323,8 +345,8 @@ fn recover_driver_content(dir: &Path, published: bool) {
     save(dir, &replay_report, guest_kernel_write(recovered, &guest));
     let finished = fs::read(recovered).unwrap();
     save(dir, &cold_report, guest_kernel_read(recovered, &guest));
-    let expected = fs::read(dir.join(format!("{phase}.json"))).unwrap();
-    if published {
+    let expected = fs::read(dir.join(format!("{reference}.json"))).unwrap();
+    if matches!(recovery, ContentRecovery::Published) {
         assert_eq!(fs::read(dir.join("driver-content.json")).unwrap(), expected);
     }
     for report in [replay_report, cold_report] {
@@ -334,7 +356,7 @@ fn recover_driver_content(dir: &Path, published: bool) {
             "{report}"
         );
     }
-    let reference_image = fs::read(dir.join(format!("{phase}.img"))).unwrap();
+    let reference_image = fs::read(dir.join(format!("{reference}.img"))).unwrap();
     let reference = Superblock::parse(reference_image[1024..2048].to_vec()).unwrap();
     let (blocks, inodes, group_blocks, group_inodes) =
         check_reference_image(recovered, dir, &format!("recovered-{phase}"));
@@ -354,11 +376,7 @@ fn recover_driver_content(dir: &Path, published: bool) {
         ),
     )
     .unwrap();
-    if published {
-        println!("Linux recovers the full payload after a published content transaction");
-    } else {
-        println!("Linux keeps the file empty after an unpublished content transaction");
-    }
+    println!("{verdict}");
 }
 
 #[cfg(unix)]
@@ -577,8 +595,15 @@ fn main() {
             return compare_copy_step(&high, CopyComparison::CreateGrowWrite);
         }
         Some("--journaled-content") => return compare_driver_content(&dir),
-        Some("--recover-unpublished-content") => return recover_driver_content(&dir, false),
-        Some("--recover-published-content") => return recover_driver_content(&dir, true),
+        Some("--recover-unpublished-content") => {
+            return recover_driver_content(&dir, ContentRecovery::Unpublished)
+        }
+        Some("--recover-published-content") => {
+            return recover_driver_content(&dir, ContentRecovery::Published)
+        }
+        Some("--recover-failed-checked-write") => {
+            return recover_driver_content(&dir, ContentRecovery::FailedCheckedWrite)
+        }
         Some("--sparse-grow") => return compare_copy_step(&dir, CopyComparison::SparseGrow),
         Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),
         Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),

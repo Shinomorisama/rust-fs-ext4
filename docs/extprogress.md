@@ -12,16 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify ownership handling when a private write commit fails.**
-Recover the exact-source [carried ownership comparison](#one-ownership-view-through-private-create-resize-and-write)
+**Next `do next` · verify ownership handling after a published write fails to checkpoint.**
+Recover the exact-source [unpublished write failure result](#a-private-write-fails-before-journal-publication)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing carried ownership evidence as the batch.
-After it passes, inject a failure before journal publication in the same
-private write. Verify that the predicted ownership never becomes current,
-the attempted commit invalidates the earlier stamp, and finish preserves
-the recovery marker. Check the durable pre-write state with the Linux
-recovery oracle. Keep public casefold write refusal. Stop after this
-failure case.
+Resolve any failed or missing unpublished evidence as the batch. After it
+passes, fail the first checkpoint write after the journal cursor has
+been written and flushed. Require the diagnostic view to stop advancing
+and finish to preserve recovery. Recover a disposable copy with Linux and
+check the published payload, inode, allocation and filesystem checker
+result. Keep public casefold write refusal. Stop after this failure case.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | **Active.** Scoped create and write predictions matched in the Linux VM. The carried view matched the staged and committed scans locally. Exact-source comparison is pending at push. Admission remains open. |
+| 6 | Recover interruptions and admit writes safely | **Active.** Carried ownership matched the staged and committed scans in the Linux VM. Local fault injection before journal publication preserved the earlier ownership and kept recovery set. Exact-source Linux recovery evidence is pending at push. Admission remains open. |
 | 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
 
 ## Route to a working card
@@ -176,6 +175,24 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### A private write fails before journal publication
+
+The private mount commits create and sparse resize and verifies the carried
+ownership view at both boundaries. The following write predicts the two
+new blocks. The test device returns a write error after storing the last
+log block and before the log flush and cursor publication. The attempted
+commit faults the mount, advances the operation epoch and refuses the
+earlier stamp. The predicted ownership remains unpublished. Finish returns
+an error with zero further writes or flushes.
+
+The saved failure image differs from its pre-write state only in journal
+log blocks. The cursor remains zero and the filesystem recovery marker
+stays set. The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+recovers a copy in Linux and compares warm and cold sparse readback with
+the Linux-created reference. Exact-source verification is pending at push.
+Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-failed-write-ownership/`.
+
 ### One ownership view through private create, resize and write
 
 The diagnostic builds an initial ownership view and predicts each change
@@ -188,8 +205,9 @@ verifies the carried view after create, resize and write.
 The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 retains the three committed checks and the cold Linux readback at each
 occupancy. The prototype runs in the test harness and uses full scans as
-oracles. Exact-source comparison is pending at push. Local evidence is
+oracles. The exact-source comparison passed for `b4e20d6`. Local evidence is
 under `casefold-evidence/checked-recovery-admission/strict-carried-ownership/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50464311621) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50464311621/artifacts/17300262776) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50464311574)
 
 ### Scoped ownership prediction for one checked create
 
