@@ -615,7 +615,6 @@ enum StrictCopyStep {
 
 fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     use crate::fs::STRICT_COPY_OWNERSHIP_LIMITS;
-    use crate::inode_roles::Role;
     use crate::jbd2::read_checked_recovery_superblock;
     use crate::ownership::{build_in_operation, InodeOwner};
     use std::io::Write;
@@ -690,7 +689,13 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         )
     });
     let plan = fs.plan_create_at(parent_ref, NAME, 0o644).unwrap();
-    assert!(plan.linear_entry.is_some());
+    let reads = dev.counts()[0];
+    let (index, child) = strict_copy_predict_create_ownership(&fs, &context, &plan, &current);
+    println!(
+        "Strict ownership scoped create: inode={} added_inodes=1 added_blocks=0 device_reads={}",
+        child.ino,
+        dev.counts()[0] - reads,
+    );
     let mut staged = strict_copy_measure_scan(&dev, "create_overlay", || {
         build_in_operation(
             &fs,
@@ -701,15 +706,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     });
     let create_reads = staged.charged_reads;
     let ino = plan.ino;
-    let index = staged
-        .inodes
-        .binary_search_by_key(&ino, |owner| owner.ino)
-        .unwrap();
-    let child = staged.inodes.remove(index);
-    assert_eq!(
-        (child.role, child.size, child.sectors, child.links),
-        (Role::Regular, 0, 0, 1)
-    );
+    assert_eq!(staged.inodes.remove(index), child);
     assert_eq!(staged.inodes, current.inodes);
     assert_eq!(staged.claims, current.claims);
     assert_eq!(staged.tree_records, current.tree_records);
@@ -1006,6 +1003,113 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         }
         _ => {}
     }
+}
+
+/// Predict the single new inode on the verified, initialized linear profile.
+fn strict_copy_predict_create_ownership(
+    fs: &Filesystem,
+    context: &MountOperation<'_>,
+    plan: &CreatePlan<'_>,
+    current: &crate::ownership::Ownership,
+) -> (usize, crate::ownership::InodeOwner) {
+    use crate::extent::{ownership::Role as ExtentRole, ExtentHeader};
+    use crate::inode_roles::{Role, Storage};
+    use crate::ownership::{InodeOwner, Owner};
+
+    let entry = plan.linear_entry.expect("expected an in-place create plan");
+    let [group] = fs.groups.as_slice() else {
+        panic!("expected one group");
+    };
+    assert!(!group.flags().contains(bgd::BgdFlags::INODE_UNINIT));
+    fs.validate_create_superblock_debit(&plan.buf).unwrap();
+    fs.validate_create_inode_allocation(&plan.buf, plan.ino)
+        .unwrap();
+    fs.validate_linear_create_entries(context, entry.parent, entry.requested, plan)
+        .unwrap();
+
+    let (parent_table, parent_offset) =
+        bgd::locate_inode(&fs.sb, &fs.groups, entry.parent.ino).unwrap();
+    let (child_table, child_offset) = bgd::locate_inode(&fs.sb, &fs.groups, plan.ino).unwrap();
+    let (parent, _) = fs
+        .buffered_inode_verified(&plan.buf, entry.parent.ino)
+        .unwrap();
+    let parent_data = fs.linear_create_data_block(&parent).unwrap().unwrap();
+    let parent_owner = Owner::Inode {
+        ino: entry.parent.ino,
+        generation: parent.generation,
+        role: Role::Directory,
+        storage: ExtentRole::Data {
+            logical: 0,
+            unwritten: false,
+        },
+    };
+    let claim_index = current
+        .claims
+        .partition_point(|claim| claim.end <= parent_data);
+    let claim = current.claims[claim_index];
+    assert_eq!(
+        (claim.start, claim.end, claim.owner),
+        (parent_data, parent_data + 1, parent_owner)
+    );
+    let (descriptor, offset) = fs.sb.descriptor_location(0);
+    let after_sb = Superblock::parse(plan.buf.dirty[&0][1024..2048].to_vec()).unwrap();
+    let after_group =
+        BlockGroupDescriptor::parse(&plan.buf.dirty[&descriptor][offset..offset + 64], 64).unwrap();
+    assert_eq!(after_sb.free_blocks_count, fs.sb.free_blocks_count);
+    assert_eq!(after_group.free_blocks_count, group.free_blocks_count);
+
+    let slots = [
+        (parent_table, parent_offset as usize),
+        (child_table, child_offset as usize),
+    ];
+    let inode_size = usize::from(fs.sb.inode_size);
+    let mut touched = vec![
+        0,
+        descriptor,
+        group.inode_bitmap,
+        parent_table,
+        child_table,
+        parent_data,
+    ];
+    touched.sort_unstable();
+    touched.dedup();
+    assert_eq!(plan.buf.dirty.keys().copied().collect::<Vec<_>>(), touched);
+    for table in touched
+        .into_iter()
+        .filter(|&table| table == parent_table || table == child_table)
+    {
+        let mut expected = fs.read_block(table).unwrap();
+        let staged = &plan.buf.dirty[&table];
+        for &(block, offset) in &slots {
+            if block == table {
+                expected[offset..offset + inode_size]
+                    .copy_from_slice(&staged[offset..offset + inode_size]);
+            }
+        }
+        assert_eq!(expected, *staged);
+    }
+
+    let (inode, _) = fs.buffered_inode_verified(&plan.buf, plan.ino).unwrap();
+    assert!(inode.is_file() && inode.has_extents() && !inode.has_inline_data());
+    let root = ExtentHeader::parse(&inode.block).unwrap();
+    assert!(root.is_leaf() && root.entries == 0);
+    assert_eq!((inode.size, inode.blocks, inode.links_count), (0, 0, 1));
+    let index = current
+        .inodes
+        .binary_search_by_key(&plan.ino, |owner| owner.ino)
+        .unwrap_err();
+    (
+        index,
+        InodeOwner {
+            ino: plan.ino,
+            generation: inode.generation,
+            role: Role::Regular,
+            storage: Storage::Extents { depth: 0 },
+            size: inode.size,
+            sectors: inode.blocks,
+            links: inode.links_count,
+        },
+    )
 }
 
 /// Predict the one-group sparse write's ownership changes from its dirty

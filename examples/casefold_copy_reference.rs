@@ -572,7 +572,9 @@ fn main() {
         Some("--content-reference") => return content_reference(&dir),
         Some("--prepare-ownership-occupancy") => return prepare_ownership_occupancy(&dir),
         Some("--compare-ownership-occupancy") => {
-            return compare_copy_step(&dir.join("occupancy-high"), CopyComparison::CreateGrowWrite);
+            let high = dir.join("occupancy-high");
+            compare_checked_create(&high);
+            return compare_copy_step(&high, CopyComparison::CreateGrowWrite);
         }
         Some("--journaled-content") => return compare_driver_content(&dir),
         Some("--recover-unpublished-content") => return recover_driver_content(&dir, false),
