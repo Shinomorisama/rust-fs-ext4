@@ -135,6 +135,8 @@ jobs:
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_copy_separate_callback_guards -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/copy-callbacks-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/copy-callbacks-plan.log
+            grep -Fq "Private checked callback guards:" tmp/strict-casefold-copy/copy-callbacks-plan.log
+            grep -Fq "refused before commit with zero writes and flushes" tmp/strict-casefold-copy/copy-callbacks-plan.log
             target/debug/examples/casefold_copy_reference --copy-callbacks
           ' 2>&1 | tee tmp/strict-casefold-copy/session.log
           (

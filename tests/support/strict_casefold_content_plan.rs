@@ -332,242 +332,16 @@ fn strict_copy_stage_write(
 
 #[test]
 fn strict_casefold_copy_separate_callback_guards() {
-    use crate::jbd2::read_checked_recovery_superblock;
-    use crate::journal_writer::JournalWriter;
-    use std::io::Write;
-
-    const NAME: &[u8] = b"Copy-Probe.bin";
-    const ALIAS: &[u8] = b"copy-probe.bin";
-    const SIZE: u64 = 5123;
-    let payload: Vec<_> = (0..SIZE).map(|i| ((i * 29 + 7) % 256) as u8).collect();
-    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
-        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
-    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
-    let output = std::path::Path::new(&output);
-    let original = std::fs::read(&fixture).unwrap();
-    let dev = strict_content_device(&original, false);
-    let mut fs = Filesystem::mount_lazy(dev.clone()).unwrap();
-    assert!(fs.sb.is_clean() && fs.csum.enabled);
-    assert_eq!(
-        (
-            fs.sb.block_size(),
-            fs.sb.desc_size,
-            fs.sb.block_group_count()
-        ),
-        (4096, 64, 1)
-    );
-    assert_eq!(
-        fs.sb.casefold_encoding().unwrap(),
-        Some(crate::superblock::CasefoldEncoding::Utf8_12_1 { strict: true })
-    );
-    let before = read_checked_recovery_superblock(&fs).unwrap().unwrap();
-    assert!(before.is_clean() && before.uses_csum_v3() && before.uses_64bit());
-    assert_eq!(fs.sb.last_orphan, 0);
-    let parent = fs.lookup_path_bytes(b"/fold_small").unwrap();
-    let parent_inode = fs.read_inode_verified(parent).unwrap().0;
-    let parent_ref = InodeRef::new(parent, parent_inode.generation);
-    assert!(fs
-        .linear_create_data_block(&parent_inode)
-        .unwrap()
-        .is_some());
-    assert!(matches!(
-        fs.lookup_entry_at(parent, ALIAS),
-        Err(Error::NotFound)
-    ));
-    dev.writable.store(true, Ordering::SeqCst);
-    let casefold_refusal = |error| matches!(error, Error::UnsupportedIncompat(bits) if bits == features::Incompat::CASEFOLD.bits());
-    assert!(casefold_refusal(
-        fs.apply_create_at(parent_ref, NAME, 0o644).unwrap_err()
-    ));
-    assert_eq!(dev.counts()[1..3], [0, 0]);
-
-    // Set up the live journal on the fixture copy. Production admission stays gated.
-    fs.managed_recovery = true;
-    fs.mark_not_clean_once().unwrap();
-    fs.set_recovery_marker(true).unwrap();
-    fs.journal = Some(Mutex::new(
-        JournalWriter::open(&fs)
-            .unwrap()
-            .unwrap()
-            .holding_needs_recovery(),
-    ));
-
-    let atime_before;
-    let child_ref = {
-        let mut context = fs.chmod_operation().unwrap();
-        let before_create = context.operation.stamp().unwrap();
-        let plan = fs.plan_create_at(parent_ref, NAME, 0o644).unwrap();
-        assert!(plan.linear_entry.is_some());
-        let planned = fs.buffered_inode_verified(&plan.buf, plan.ino).unwrap().0;
-        let child = InodeRef::new(plan.ino, planned.generation);
-        assert_eq!(fs.commit_create_in(&mut context, plan).unwrap(), child.ino);
-        assert!(matches!(
-            context.operation.check(before_create),
-            Err(Error::Stale)
-        ));
-        let (inode, _) = fs.live_inode(child).unwrap();
-        assert!(inode.is_file() && inode.has_extents() && !inode.has_inline_data());
-        assert_eq!((inode.size, inode.blocks, inode.links_count), (0, 0, 1));
-        assert!(matches!(
-            fs.try_enter_operation(),
-            Err(Error::Unsupported("filesystem operation already active"))
-        ));
-        let after_create = dev.counts();
-        assert!(matches!(
-            fs.plan_create_at(parent_ref, ALIAS, 0o644),
-            Err(Error::AlreadyExists)
-        ));
-        assert_eq!(dev.counts()[1..3], after_create[1..3]);
-
-        context = strict_copy_next_guard(&fs, context);
-        let before_resize = context.operation.stamp().unwrap();
-        let (inode, raw) = fs.live_inode(child).unwrap();
-        let resized = fs
-            .build_sparse_grow_inode(child.ino, &inode, raw, SIZE)
-            .unwrap();
-        fs.check_chmod_context(&context).unwrap();
-        fs.commit_metadata_in(&mut context, child.ino, &resized)
-            .unwrap();
-        assert!(matches!(
-            context.operation.check(before_resize),
-            Err(Error::Stale)
-        ));
-        assert_eq!(dev.counts()[1] - after_create[1], 7);
-        assert_eq!(dev.counts()[2] - after_create[2], 4);
-        let (after, _) = fs.live_inode(child).unwrap();
-        assert_eq!((after.size, after.blocks, after.links_count), (SIZE, 0, 1));
-        assert_eq!(after.block, inode.block);
-        {
-            context = strict_copy_next_guard(&fs, context);
-            {
-                let stamp = context.operation.stamp().unwrap();
-                let counts = dev.counts();
-                let image = dev.bytes();
-                let stale = InodeRef::new(child.ino, after.generation.wrapping_add(1));
-                assert!(matches!(
-                    strict_copy_stage_write(&fs, &context, stale, &payload),
-                    Err(Error::Stale)
-                ));
-                context.operation.check(stamp).unwrap();
-                assert_eq!(dev.counts()[1..3], counts[1..3]);
-                assert!(dev.bytes() == image);
-                println!("stale write handle for inode {} refused before commit with zero writes and flushes", child.ino);
-                context = strict_copy_next_guard(&fs, context);
-            }
-            let before_write = context.operation.stamp().unwrap();
-            let counts = dev.counts();
-            let sb = Superblock::read(dev.as_ref()).unwrap();
-            let (buf, size) = strict_copy_stage_write(&fs, &context, child, &payload).unwrap();
-            assert_eq!(size, SIZE);
-            assert_eq!(dev.counts()[1..3], counts[1..3]);
-            fs.check_chmod_context(&context).unwrap();
-            context.effect(|| fs.commit_block_buffer(buf)).unwrap();
-            assert!(matches!(
-                context.operation.check(before_write),
-                Err(Error::Stale)
-            ));
-            assert_eq!(dev.counts()[2] - counts[2], 4);
-
-            let (written, _) = fs.live_inode(child).unwrap();
-            assert_eq!(
-                (written.size, written.blocks, written.links_count),
-                (SIZE, 16, 1)
-            );
-            let first = fs.map_inode_logical(&written, 0).unwrap().unwrap();
-            let second = fs.map_inode_logical(&written, 1).unwrap().unwrap();
-            assert_ne!(first, second);
-            assert_eq!(fs.read_block(first).unwrap(), payload[..4096]);
-            let tail = fs.read_block(second).unwrap();
-            assert_eq!(tail[..1027], payload[4096..]);
-            assert!(tail[1027..].iter().all(|&byte| byte == 0));
-            let updated = Superblock::read(dev.as_ref()).unwrap();
-            assert_eq!(updated.free_blocks_count + 2, sb.free_blocks_count);
-            assert_eq!(updated.free_inodes_count, sb.free_inodes_count);
-
-            context = strict_copy_next_guard(&fs, context);
-            let before_mtime = context.operation.stamp().unwrap();
-            let counts = dev.counts();
-            let (written, raw_written) = fs.live_inode(child).unwrap();
-            let attr = strict_copy_mtime_plan(&fs, child, &raw_written);
-            assert_eq!(dev.counts()[1..3], counts[1..3]);
-            fs.check_chmod_context(&context).unwrap();
-            fs.commit_metadata_in(&mut context, child.ino, &attr)
-                .unwrap();
-            assert!(matches!(
-                context.operation.check(before_mtime),
-                Err(Error::Stale)
-            ));
-            assert_eq!(dev.counts()[1] - counts[1], 7);
-            assert_eq!(dev.counts()[2] - counts[2], 4);
-            assert_eq!(fs.live_inode(child).unwrap().1, attr);
-
-            atime_before = (written.atime, written.atime_nsec);
-        }
-        for name in [ALIAS, NAME] {
-            let entry = fs.lookup_entry_at(parent, name).unwrap();
-            assert_eq!((entry.inode, entry.name.as_slice()), (child.ino, NAME));
-        }
-        child
-    };
-    assert!(casefold_refusal(
-        fs.apply_truncate_ino(child_ref, SIZE + 1).unwrap_err()
-    ));
-    let counts = dev.counts();
-    assert!(casefold_refusal(
-        fs.apply_pwrite_ino(child_ref, 0, &payload).unwrap_err()
-    ));
-    assert_eq!(dev.counts()[1..3], counts[1..3]);
-    let counts = dev.counts();
-    let (seconds, nanos) = STRICT_COPY_MTIME;
-    assert!(casefold_refusal(
-        fs.apply_utimens_ino(child_ref, 0, crate::fs::UTIME_OMIT, seconds, nanos)
-            .unwrap_err()
-    ));
-    assert_eq!(dev.counts()[1..3], counts[1..3]);
-    let name = "driver-copy-callbacks";
-    let live_journal = read_checked_recovery_superblock(&fs).unwrap().unwrap();
-    assert_eq!(
-        (live_journal.sequence, live_journal.start),
-        (before.sequence.wrapping_add(4), 0)
-    );
-    assert_ne!(
-        Superblock::read(dev.as_ref()).unwrap().feature_incompat
-            & features::Incompat::RECOVER.bits(),
-        0
-    );
-    strict_copy_flush_and_finish(fs, &dev, live_journal.sequence, false);
-
-    dev.writable.store(false, Ordering::SeqCst);
-    let reopened = Filesystem::mount_lazy(dev.clone()).unwrap();
-    let journal = read_checked_recovery_superblock(&reopened)
-        .unwrap()
-        .unwrap();
-    assert!(journal.is_clean());
-    assert!(reopened.sb.is_clean());
-    assert_eq!(
-        reopened.sb.feature_incompat & features::Incompat::RECOVER.bits(),
-        0
-    );
-    assert_eq!(journal.sequence, live_journal.sequence);
-    let (child, _) = reopened.live_inode(child_ref).unwrap();
-    assert_eq!((child.size, child.blocks), (SIZE, 16));
-    let (seconds, nanos) = atime_before;
-    assert_eq!((child.mtime, child.mtime_nsec), STRICT_COPY_MTIME);
-    assert_eq!((child.atime, child.atime_nsec), (seconds, nanos));
-    let atime_ns = seconds * 1_000_000_000 + i64::from(nanos);
-    std::fs::write(
-        output.join(format!("{name}-before.json")),
-        format!("{{\"atime_ns\":{atime_ns}}}\n"),
-    )
-    .unwrap();
-    let mut file = std::fs::File::create_new(output.join(format!("{name}.img"))).unwrap();
-    file.write_all(&dev.bytes()).unwrap();
-    file.sync_all().unwrap();
-    assert!(std::fs::read(fixture).unwrap() == original);
-    println!("separate callback guards completed inode={} generation={} size={SIZE} sectors=16 journal sequence {} -> {} cursor {}", child_ref.ino, child.generation, before.sequence, journal.sequence, journal.start);
+    strict_copy_checked_mount_step(StrictCopyStep::CallbackGuards);
 }
 
-fn strict_copy_flush_and_finish(fs: Filesystem, dev: &Device, sequence: u32, failed_flush: bool) {
+fn strict_copy_flush_and_finish(
+    fs: Filesystem,
+    dev: &Device,
+    child: InodeRef,
+    sequence: u32,
+    failed_flush: bool,
+) {
     use crate::jbd2::read_checked_recovery_superblock;
 
     let counts = dev.counts();
@@ -576,6 +350,7 @@ fn strict_copy_flush_and_finish(fs: Filesystem, dev: &Device, sequence: u32, fai
         dev.fail_flush.store(counts[2] + 1, Ordering::SeqCst);
     }
     let mut context = fs.chmod_operation().unwrap();
+    fs.live_inode(child).unwrap();
     let flush = context.effect(|| fs.flush());
     if failed_flush {
         assert!(
@@ -833,6 +608,7 @@ enum StrictCopyStep {
     Write,
     ModificationTime,
     FlushAndRelease { fail_flush: bool },
+    CallbackGuards,
 }
 
 fn strict_copy_checked_mount_step(step: StrictCopyStep) {
@@ -854,10 +630,14 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         StrictCopyStep::ModificationTime => (4, "driver-copy-timestamp"),
         StrictCopyStep::FlushAndRelease { fail_flush: false } => (4, "driver-copy-flushed"),
         StrictCopyStep::FlushAndRelease { fail_flush: true } => (4, "driver-copy-flush-failed"),
+        StrictCopyStep::CallbackGuards => (4, "driver-copy-callbacks"),
     };
+    let separate_callbacks = matches!(step, StrictCopyStep::CallbackGuards);
     let update_mtime = matches!(
         step,
-        StrictCopyStep::ModificationTime | StrictCopyStep::FlushAndRelease { .. }
+        StrictCopyStep::ModificationTime
+            | StrictCopyStep::FlushAndRelease { .. }
+            | StrictCopyStep::CallbackGuards
     );
     let write_content = matches!(step, StrictCopyStep::Write) || update_mtime;
     let (expected, sectors) = match step {
@@ -926,7 +706,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     assert_eq!(fs.commit_create_in(&mut context, plan).unwrap(), ino);
     assert!(matches!(context.operation.check(stamp), Err(Error::Stale)));
     let child_ref = InodeRef::new(ino, child.generation);
-    let (inode, raw) = fs.live_inode(child_ref).unwrap();
+    let (inode, _) = fs.live_inode(child_ref).unwrap();
     assert!(inode.is_file() && inode.has_extents());
     assert_eq!((inode.size, inode.blocks, inode.links_count), (0, 0, 1));
     for name in [ALIAS, NAME] {
@@ -941,7 +721,15 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     assert_eq!(dev.counts()[1..3], after[1..3]);
 
     if !matches!(step, StrictCopyStep::Create) {
+        if separate_callbacks {
+            assert!(matches!(
+                fs.try_enter_operation(),
+                Err(Error::Unsupported("filesystem operation already active"))
+            ));
+            context = strict_copy_next_guard(&fs, context);
+        }
         let stamp = context.operation.stamp().unwrap();
+        let (inode, raw) = fs.live_inode(child_ref).unwrap();
         let resized = fs
             .build_sparse_grow_inode(ino, &inode, raw, GROWN_SIZE)
             .unwrap();
@@ -982,6 +770,22 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     }
 
     if write_content {
+        if separate_callbacks {
+            context = strict_copy_next_guard(&fs, context);
+            let stamp = context.operation.stamp().unwrap();
+            let counts = dev.counts();
+            let image = dev.bytes();
+            let stale = InodeRef::new(ino, child.generation.wrapping_add(1));
+            assert!(matches!(
+                strict_copy_stage_write(&fs, &context, stale, &expected),
+                Err(Error::Stale)
+            ));
+            context.operation.check(stamp).unwrap();
+            assert_eq!(dev.counts()[1..3], counts[1..3]);
+            assert!(dev.bytes() == image);
+            println!("stale write handle for inode {ino} refused before commit with zero writes and flushes");
+            context = strict_copy_next_guard(&fs, context);
+        }
         let stamp = context.operation.stamp().unwrap();
         let before = dev.counts();
         let sb_before = Superblock::read(dev.as_ref()).unwrap();
@@ -1059,6 +863,9 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
 
     let mut atime_before = None;
     if update_mtime {
+        if separate_callbacks {
+            context = strict_copy_next_guard(&fs, context);
+        }
         let stamp = context.operation.stamp().unwrap();
         let counts = dev.counts();
         let (inode, raw) = fs.live_inode(child_ref).unwrap();
@@ -1123,13 +930,17 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         fs.sb.feature_incompat & features::Incompat::RECOVER.bits(),
         0
     );
-    let failed_flush = if let StrictCopyStep::FlushAndRelease { fail_flush } = step {
-        strict_copy_flush_and_finish(fs, &dev, journal_after.sequence, fail_flush);
-        fail_flush
+    let explicit_flush = match step {
+        StrictCopyStep::FlushAndRelease { fail_flush } => Some(fail_flush),
+        StrictCopyStep::CallbackGuards => Some(false),
+        _ => None,
+    };
+    if let Some(fail_flush) = explicit_flush {
+        strict_copy_flush_and_finish(fs, &dev, child_ref, journal_after.sequence, fail_flush);
     } else {
         fs.finish().unwrap();
-        false
-    };
+    }
+    let failed_flush = explicit_flush == Some(true);
     let released = Superblock::read(dev.as_ref()).unwrap();
     assert_eq!(released.is_clean(), !failed_flush);
     assert_eq!(
@@ -1190,6 +1001,12 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         }
         StrictCopyStep::FlushAndRelease { fail_flush: true } => {
             println!("Private checked flush failure: finish refused, recovery marker retained, zero cleanup writes and flushes");
+        }
+        StrictCopyStep::CallbackGuards => {
+            println!(
+                "Private checked callback guards: inode {ino} generation {}, journal sequence {} -> {}, cursor {}",
+                child.generation, journal_before.sequence, journal.sequence, journal.start
+            );
         }
         _ => {}
     }
