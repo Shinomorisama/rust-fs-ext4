@@ -138,6 +138,17 @@ jobs:
             grep -Fq "Private checked callback guards:" tmp/strict-casefold-copy/copy-callbacks-plan.log
             grep -Fq "refused before commit with zero writes and flushes" tmp/strict-casefold-copy/copy-callbacks-plan.log
             target/debug/examples/casefold_copy_reference --copy-callbacks
+            target/debug/examples/casefold_copy_reference --prepare-ownership-occupancy
+            export FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/occupancy-high"
+            export FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img"
+            chmod a-w "$FS_EXT4_STRICT_CASEFOLD_POST_CREATE"
+            cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_copy_admission_requires_a_checked_view -- --exact --nocapture \
+              2>&1 | tee "$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/admission-plan.log"
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" "$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/admission-plan.log"
+            cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_create_grow_write_checked -- --exact --nocapture \
+              2>&1 | tee "$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/copy-content-plan.log"
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" "$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/copy-content-plan.log"
+            target/debug/examples/casefold_copy_reference --compare-ownership-occupancy
           ' 2>&1 | tee tmp/strict-casefold-copy/session.log
           (
             cd tmp/strict-casefold-copy
@@ -154,6 +165,13 @@ jobs:
             sha256sum -c copy-timestamp.sha256
             sha256sum -c copy-release.sha256
             sha256sum -c copy-callbacks.sha256
+            (cd occupancy-high && sha256sum -c copy-content.sha256)
+            for prefix in . occupancy-high; do
+              grep -q '^Strict ownership scan clean_preflight:' "$prefix/admission-plan.log"
+              grep -q '^Strict ownership mount:' "$prefix/copy-content-plan.log"
+              grep -q '^Strict ownership scan write_overlay:' "$prefix/copy-content-plan.log"
+              grep -q '^Strict ownership checked write:' "$prefix/copy-content-plan.log"
+            done
             grep -Fxq 'Linux content reference passed: alias-first readback, one allocated block and two clean images' session.log
             grep -Fxq 'Driver content matches the cold Linux reference' session.log
             grep -Fxq 'Linux keeps the file empty after an unpublished content transaction' session.log

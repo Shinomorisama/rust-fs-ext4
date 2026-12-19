@@ -477,7 +477,9 @@ fn strict_copy_admission_requires_a_checked_view() {
 
     let empty = BlockBuffer::new(4096);
     let limits = crate::fs::STRICT_COPY_OWNERSHIP_LIMITS;
-    let owners = ownership::build(&fs, &empty, limits).unwrap();
+    let owners = strict_copy_measure_scan(&dev, "clean_preflight", || {
+        ownership::build(&fs, &empty, limits)
+    });
     assert!(owners.inodes.iter().any(|record| record.ino == parent
         && record.generation == dir.generation
         && record.role == Role::Directory));
@@ -656,7 +658,17 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
     let original = std::fs::read(&fixture).unwrap();
     let dev = strict_content_device(&original, true);
+    let start = std::time::Instant::now();
     let fs = Filesystem::mount_strict_copy_checked(dev.clone(), PARENT).unwrap();
+    println!(
+        "Strict ownership mount: blocks={} inodes={} allocated_inodes={} allocated_blocks={} device_reads={} elapsed_us={}",
+        fs.sb.blocks_count,
+        fs.sb.inodes_count,
+        fs.sb.inodes_count - fs.sb.free_inodes_count,
+        fs.sb.blocks_count - fs.sb.free_blocks_count,
+        dev.counts()[0],
+        start.elapsed().as_micros(),
+    );
     let journal_before = read_checked_recovery_superblock(&fs).unwrap().unwrap();
     let before = dev.counts();
     assert!(matches!(
@@ -670,22 +682,24 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     let (dir, _) = fs.read_inode_verified(parent).unwrap();
     let parent_ref = InodeRef::new(parent, dir.generation);
     assert!(fs.linear_create_data_block(&dir).unwrap().is_some());
-    let current = build_in_operation(
-        &fs,
-        &BlockBuffer::new(fs.sb.block_size()),
-        STRICT_COPY_OWNERSHIP_LIMITS,
-        &context.operation,
-    )
-    .unwrap();
+    let current = strict_copy_measure_scan(&dev, "create_current", || {
+        build_in_operation(
+            &fs,
+            &BlockBuffer::new(fs.sb.block_size()),
+            STRICT_COPY_OWNERSHIP_LIMITS,
+            &context.operation,
+        )
+    });
     let plan = fs.plan_create_at(parent_ref, NAME, 0o644).unwrap();
     assert!(plan.linear_entry.is_some());
-    let mut staged = build_in_operation(
-        &fs,
-        &plan.buf,
-        STRICT_COPY_OWNERSHIP_LIMITS,
-        &context.operation,
-    )
-    .unwrap();
+    let mut staged = strict_copy_measure_scan(&dev, "create_overlay", || {
+        build_in_operation(
+            &fs,
+            &plan.buf,
+            STRICT_COPY_OWNERSHIP_LIMITS,
+            &context.operation,
+        )
+    });
     let create_reads = staged.charged_reads;
     let ino = plan.ino;
     let index = staged
@@ -738,8 +752,9 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         let (table, _) = bgd::locate_inode(&fs.sb, &fs.groups, ino).unwrap();
         assert_eq!(buf.dirty.keys().copied().collect::<Vec<_>>(), [table]);
 
-        let grown = build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
-            .unwrap();
+        let grown = strict_copy_measure_scan(&dev, "resize_overlay", || {
+            build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
+        });
         staged.inodes.insert(
             index,
             InodeOwner {
@@ -789,6 +804,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         let stamp = context.operation.stamp().unwrap();
         let before = dev.counts();
         let sb_before = Superblock::read(dev.as_ref()).unwrap();
+        let write_started = std::time::Instant::now();
         let (buf, size) = strict_copy_stage_write(&fs, &context, child_ref, &expected).unwrap();
         assert_eq!(size, GROWN_SIZE);
         let (inode, _) = fs.buffered_inode_verified(&buf, ino).unwrap();
@@ -803,9 +819,9 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             .iter()
             .all(|&byte| byte == 0));
 
-        let written =
+        let written = strict_copy_measure_scan(&dev, "write_overlay", || {
             build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
-                .unwrap();
+        });
         staged.inodes[index].sectors = sectors;
         assert_eq!(written.inodes, staged.inodes);
         // A contiguous allocation may be represented by one extent.
@@ -849,6 +865,11 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         fs.commit_guarded_buffer(&mut context, buf).unwrap();
         assert!(matches!(context.operation.check(stamp), Err(Error::Stale)));
         assert_eq!(dev.counts()[2] - before[2], 4);
+        println!(
+            "Strict ownership checked write: device_reads={} elapsed_us={}",
+            dev.counts()[0] - before[0],
+            write_started.elapsed().as_micros(),
+        );
         let sb_after = Superblock::read(dev.as_ref()).unwrap();
         assert_eq!(sb_after.free_blocks_count + 2, sb_before.free_blocks_count);
         assert_eq!(sb_after.free_inodes_count, sb_before.free_inodes_count);
@@ -879,9 +900,9 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         assert_eq!(raw, updated);
         assert_eq!((inode.mtime, inode.mtime_nsec), STRICT_COPY_MTIME);
         assert_eq!((inode.atime, inode.atime_nsec), atime);
-        let timestamped =
+        let timestamped = strict_copy_measure_scan(&dev, "timestamp_overlay", || {
             build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
-                .unwrap();
+        });
         assert_eq!(timestamped.inodes, staged.inodes);
         assert_eq!(timestamped.claims, staged.claims);
         assert_eq!(timestamped.tree_records, staged.tree_records);
@@ -1010,6 +1031,24 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         }
         _ => {}
     }
+}
+
+fn strict_copy_measure_scan(
+    dev: &Device,
+    phase: &str,
+    build: impl FnOnce() -> Result<crate::ownership::Ownership>,
+) -> crate::ownership::Ownership {
+    let reads = dev.counts()[0];
+    let start = std::time::Instant::now();
+    let owners = build().unwrap();
+    println!(
+        "Strict ownership scan {phase}: allocated_inodes={} charged_reads={} device_reads={} elapsed_us={}",
+        owners.inodes.len(),
+        owners.charged_reads,
+        dev.counts()[0] - reads,
+        start.elapsed().as_micros(),
+    );
+    owners
 }
 
 fn strict_content_device(original: &[u8], writable: bool) -> Arc<Device> {

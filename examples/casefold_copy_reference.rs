@@ -232,6 +232,38 @@ fn compare_driver_content(dir: &Path) {
 }
 
 #[cfg(unix)]
+fn prepare_ownership_occupancy(dir: &Path) {
+    let high = dir.join("occupancy-high");
+    fs::create_dir(&high).unwrap();
+    let base = dir.join("fixture.img");
+    let populated = high.join("fixture.img");
+    fs::write(&populated, fs::read(&base).unwrap()).unwrap();
+    let populated = populated.to_str().unwrap();
+    save(
+        &high,
+        "occupancy",
+        guest_kernel_write(populated, &content_guest("add-empty-inodes")),
+    );
+    let low = check_reference_image(base.to_str().unwrap(), dir, "occupancy-low");
+    let high_counts = check_reference_image(populated, &high, "occupancy-high");
+    assert_eq!(high_counts, (low.0, low.1 - 224, low.2, low.3 - 224));
+
+    let empty = high.join("empty.img");
+    fs::copy(populated, &empty).unwrap();
+    let empty = empty.to_str().unwrap();
+    save(
+        &high,
+        "create-empty",
+        guest_kernel_write(empty, &content_guest("create")),
+    );
+    save(
+        &high,
+        "empty",
+        guest_kernel_read(empty, &content_guest("empty")),
+    );
+}
+
+#[cfg(unix)]
 fn compare_checked_create(dir: &Path) {
     let phase = "driver-checked-create";
     let path = dir.join(format!("{phase}.img"));
@@ -538,6 +570,10 @@ fn main() {
     let mode = std::env::args().nth(1);
     let (kind, phase) = match mode.as_deref() {
         Some("--content-reference") => return content_reference(&dir),
+        Some("--prepare-ownership-occupancy") => return prepare_ownership_occupancy(&dir),
+        Some("--compare-ownership-occupancy") => {
+            return compare_copy_step(&dir.join("occupancy-high"), CopyComparison::CreateGrowWrite);
+        }
         Some("--journaled-content") => return compare_driver_content(&dir),
         Some("--recover-unpublished-content") => return recover_driver_content(&dir, false),
         Some("--recover-published-content") => return recover_driver_content(&dir, true),

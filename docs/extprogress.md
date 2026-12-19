@@ -12,16 +12,16 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · measure ownership scan cost as inode occupancy rises.**
-Recover the exact-source [private callback result](#the-private-checked-copy-keeps-identity-across-callbacks)
+**Next `do next` · verify the ownership changes from one checked write.**
+Recover the exact-source [occupancy comparison](#ownership-scan-cost-at-two-inode-occupancies)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing callback evidence as the batch. After it
-passes, generate two strict fixtures in the Linux VM with the same geometry
-and small casefold parent. Vary the number of unrelated allocated inodes.
-Measure first private mount and one checked write on each. Record allocated
-inodes, charged reads, device reads and elapsed time for the mount and the
-ownership scans. Keep public casefold write refusal. Stop after the
-fixed-geometry comparison.
+Resolve any failed or missing occupancy evidence as the batch. After it
+passes, use the measured fixture pair to check one write against a complete
+ownership view. Identify the current inode and the two new blocks in the
+transaction, then compare the predicted changes with the full staged scan.
+Record the reads needed for the scoped checks separately from the full
+scan. Keep public casefold write refusal. Stop after the single-write
+comparison.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | **Active.** Explicit flush, clean finish and refusal after a failed flush passed in the Linux VM. Separate callbacks on the private mount preserved file identity locally and refused a stale handle without writes. Exact-source callback comparison is pending at push. Admission remains open. |
+| 6 | Recover interruptions and admit writes safely | **Active.** Clean finish, failed-flush refusal and separate callbacks passed in the Linux VM. The fixed-geometry ownership scan comparison is pending at push. Admission remains open. |
 | 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
 
 ## Route to a working card
@@ -176,6 +176,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Ownership scan cost at two inode occupancies
+
+The focused Linux workflow clones the original strict image and adds
+224 empty files to its ordinary directory. Both inputs keep the same
+geometry, allocated block count and small casefold parent. The workflow
+judges both starting images and both released driver copies. It runs the
+same checked mount, create, resize and write for each occupancy and verifies
+the cold alias-first payload against the respective Linux-created copy.
+
+The logs record first-mount and checked-write device reads and elapsed
+microseconds. They also record the charged reads, device reads and time
+for the clean preflight and each staged ownership scan. The clean
+preflight uses the same scan as admission on its own read-only view.
+The timings are single observations using an in-memory device on the same
+runner. Exact-source evidence is pending at push. Local results are under
+`casefold-evidence/checked-recovery-admission/strict-ownership-occupancy/`.
+
 ### The private checked copy keeps identity across callbacks
 
 The separate-callback test runs create, resize, write, modification time
@@ -189,9 +206,10 @@ commits leave the journal cursor at zero, and flush permits clean finish.
 
 The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 checks cold, alias-first readback against the Linux reference with the
-exact payload and timestamps. Exact-source callback comparison is pending
-at push. Local evidence is under
+exact payload and timestamps. The exact-source comparison passed for
+`1eb2525`. Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-checked-callbacks/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50445511267) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50445511267/artifacts/17292164827) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50445511241)
 
 ### Explicit flush and release after the private checked copy
 

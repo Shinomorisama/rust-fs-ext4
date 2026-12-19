@@ -36,7 +36,19 @@ def set_mtime(fd):
 
 
 phase, = sys.argv[1:]
-if phase in ("create", "create-grow", "create-grow-write", "create-grow-write-mtime"):
+if phase == "add-empty-inodes":
+    ordinary = os.fsencode(os.environ["MNT"]) + b"/ordinary"
+    before = os.stat(ordinary)
+    free = os.statvfs(ordinary)
+    for index in range(224):
+        create_empty(ordinary + f"/occ-{index:04d}".encode())
+    after = os.stat(ordinary)
+    occupied = os.statvfs(ordinary)
+    assert (before.st_size, before.st_blocks) == (after.st_size, after.st_blocks)
+    assert free.f_bfree == occupied.f_bfree
+    assert free.f_ffree - occupied.f_ffree == 224
+    print(json.dumps({"extra_inodes": 224, "extra_blocks": 0}))
+elif phase in ("create", "create-grow", "create-grow-write", "create-grow-write-mtime"):
     assert sorted(os.listdir(parent)) == [names[0], names[2]]
     with open(stored, "xb") as stream:
         assert outcome(lambda: create_empty(alias)) == errno.EEXIST
