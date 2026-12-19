@@ -640,6 +640,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             | StrictCopyStep::CallbackGuards
     );
     let write_content = matches!(step, StrictCopyStep::Write) || update_mtime;
+    let check_committed = matches!(step, StrictCopyStep::Write);
     let (expected, sectors) = match step {
         StrictCopyStep::Create => (Vec::new(), 0),
         StrictCopyStep::Resize => (vec![0; GROWN_SIZE as usize], 0),
@@ -680,7 +681,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     let (dir, _) = fs.read_inode_verified(parent).unwrap();
     let parent_ref = InodeRef::new(parent, dir.generation);
     assert!(fs.linear_create_data_block(&dir).unwrap().is_some());
-    let current = strict_copy_measure_scan(&dev, "create_current", || {
+    let mut current = strict_copy_measure_scan(&dev, "create_current", || {
         build_in_operation(
             &fs,
             &BlockBuffer::new(fs.sb.block_size()),
@@ -688,6 +689,8 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             &context.operation,
         )
     });
+    let initial_claims = current.claims.len();
+    let initial_reads = current.charged_reads;
     let plan = fs.plan_create_at(parent_ref, NAME, 0o644).unwrap();
     let reads = dev.counts()[0];
     let (index, child) = strict_copy_predict_create_ownership(&fs, &context, &plan, &current);
@@ -715,6 +718,11 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
 
     assert_eq!(fs.commit_create_in(&mut context, plan).unwrap(), ino);
     assert!(matches!(context.operation.check(stamp), Err(Error::Stale)));
+    current.inodes.insert(index, child);
+    let mut view_stamp = context.operation.stamp().unwrap();
+    if check_committed {
+        strict_copy_check_committed_ownership(&fs, &context, &dev, &current, "create");
+    }
     let child_ref = InodeRef::new(ino, child.generation);
     let (inode, _) = fs.live_inode(child_ref).unwrap();
     assert!(inode.is_file() && inode.has_extents());
@@ -738,7 +746,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             ));
             context = strict_copy_next_guard(&fs, context);
         }
-        let stamp = context.operation.stamp().unwrap();
+        context.operation.check(view_stamp).unwrap();
         let (inode, raw) = fs.live_inode(child_ref).unwrap();
         let resized = fs
             .build_sparse_grow_inode(ino, &inode, raw, GROWN_SIZE)
@@ -748,24 +756,41 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         let (table, _) = bgd::locate_inode(&fs.sb, &fs.groups, ino).unwrap();
         assert_eq!(buf.dirty.keys().copied().collect::<Vec<_>>(), [table]);
 
+        let (staged_inode, staged_raw) = fs.buffered_inode_verified(&buf, ino).unwrap();
+        assert_eq!(staged_raw, resized);
+        assert_eq!(staged_inode.generation, child.generation);
+        assert_eq!(staged_inode.block, inode.block);
+        assert_eq!(
+            (
+                staged_inode.size,
+                staged_inode.blocks,
+                staged_inode.links_count
+            ),
+            (GROWN_SIZE, 0, 1)
+        );
+        let resized_owner = InodeOwner {
+            size: staged_inode.size,
+            ..current.inodes[index]
+        };
         let grown = strict_copy_measure_scan(&dev, "resize_overlay", || {
             build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
         });
-        staged.inodes.insert(
-            index,
-            InodeOwner {
-                size: GROWN_SIZE,
-                ..child
-            },
-        );
-        assert_eq!(grown.inodes, staged.inodes);
-        assert_eq!(grown.claims, staged.claims);
-        assert_eq!(grown.tree_records, staged.tree_records);
-        context.operation.check(stamp).unwrap();
+        strict_copy_check_predicted_inode(&current, &grown, index, resized_owner);
+        assert_eq!(grown.claims, current.claims);
+        assert_eq!(grown.tree_records, current.tree_records);
+        context.operation.check(view_stamp).unwrap();
         assert_eq!(dev.counts()[1..3], after[1..3]);
         fs.check_chmod_context(&context).unwrap();
         fs.commit_guarded_buffer(&mut context, buf).unwrap();
-        assert!(matches!(context.operation.check(stamp), Err(Error::Stale)));
+        assert!(matches!(
+            context.operation.check(view_stamp),
+            Err(Error::Stale)
+        ));
+        current.inodes[index] = resized_owner;
+        view_stamp = context.operation.stamp().unwrap();
+        if check_committed {
+            strict_copy_check_committed_ownership(&fs, &context, &dev, &current, "resize");
+        }
         assert_eq!(dev.counts()[1..3], [after[1] + 7, after[2] + 4]);
         let (live, _) = fs.live_inode(child_ref).unwrap();
         assert_eq!(
@@ -797,7 +822,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             println!("stale write handle for inode {ino} refused before commit with zero writes and flushes");
             context = strict_copy_next_guard(&fs, context);
         }
-        let stamp = context.operation.stamp().unwrap();
+        context.operation.check(view_stamp).unwrap();
         let before = dev.counts();
         let sb_before = Superblock::read(dev.as_ref()).unwrap();
         let write_started = std::time::Instant::now();
@@ -805,7 +830,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         assert_eq!(size, GROWN_SIZE);
         let reads = dev.counts()[0];
         let (updated, new_claims, [first, second]) =
-            strict_copy_predict_write_ownership(&fs, &buf, &staged, index);
+            strict_copy_predict_write_ownership(&fs, &buf, &current, index);
         println!(
             "Strict ownership scoped write: inode={ino} added_blocks=2 metadata_reads=4 device_reads={}",
             dev.counts()[0] - reads,
@@ -821,21 +846,27 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         let written = strict_copy_measure_scan(&dev, "write_overlay", || {
             build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
         });
-        let unchanged_claims = staged.claims.len();
-        let expected_records = staged.tree_records + new_claims.len();
-        let mut predicted_claims = staged.claims.clone();
+        let unchanged_claims = current.claims.len();
+        let expected_records = current.tree_records + new_claims.len();
+        let mut predicted_claims = current.claims.clone();
         predicted_claims.extend(new_claims);
         predicted_claims.sort_unstable_by_key(|claim| (claim.start, claim.end));
-        staged.inodes[index] = updated;
-        assert_eq!(written.inodes, staged.inodes);
+        strict_copy_check_predicted_inode(&current, &written, index, updated);
         assert_eq!(written.claims, predicted_claims);
         assert_eq!(written.tree_records, expected_records);
 
-        context.operation.check(stamp).unwrap();
+        context.operation.check(view_stamp).unwrap();
         assert_eq!(dev.counts()[1..3], before[1..3]);
         fs.check_chmod_context(&context).unwrap();
         fs.commit_guarded_buffer(&mut context, buf).unwrap();
-        assert!(matches!(context.operation.check(stamp), Err(Error::Stale)));
+        assert!(matches!(
+            context.operation.check(view_stamp),
+            Err(Error::Stale)
+        ));
+        current.inodes[index] = updated;
+        current.claims = predicted_claims;
+        current.tree_records = expected_records;
+        view_stamp = context.operation.stamp().unwrap();
         assert_eq!(dev.counts()[2] - before[2], 4);
         println!(
             "Strict ownership checked write: device_reads={} elapsed_us={}",
@@ -851,7 +882,9 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             "Private checked content write: inode {ino} generation {}, size {size}, sectors {sectors}, two new data blocks, {} unchanged claims, {} staged charged reads",
             child.generation, unchanged_claims, written.charged_reads,
         );
-        staged = written;
+        if check_committed {
+            strict_copy_check_committed_ownership(&fs, &context, &dev, &current, "write");
+        }
     }
 
     let mut atime_before = None;
@@ -859,7 +892,8 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         if separate_callbacks {
             context = strict_copy_next_guard(&fs, context);
         }
-        let stamp = context.operation.stamp().unwrap();
+        let stamp = view_stamp;
+        context.operation.check(stamp).unwrap();
         let counts = dev.counts();
         let (inode, raw) = fs.live_inode(child_ref).unwrap();
         let atime = (inode.atime, inode.atime_nsec);
@@ -875,9 +909,9 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         let timestamped = strict_copy_measure_scan(&dev, "timestamp_overlay", || {
             build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
         });
-        assert_eq!(timestamped.inodes, staged.inodes);
-        assert_eq!(timestamped.claims, staged.claims);
-        assert_eq!(timestamped.tree_records, staged.tree_records);
+        assert_eq!(timestamped.inodes, current.inodes);
+        assert_eq!(timestamped.claims, current.claims);
+        assert_eq!(timestamped.tree_records, current.tree_records);
         context.operation.check(stamp).unwrap();
         assert_eq!(dev.counts()[1..3], counts[1..3]);
         fs.check_chmod_context(&context).unwrap();
@@ -891,6 +925,9 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             "Private checked modification time: inode {ino} generation {}, mtime {seconds}.{nanos:09}, atime preserved, {} unchanged claims, {} staged charged reads",
             child.generation, timestamped.claims.len(), timestamped.charged_reads,
         );
+    }
+    if !update_mtime {
+        context.operation.check(view_stamp).unwrap();
     }
     drop(context);
 
@@ -984,8 +1021,8 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     file.sync_all().unwrap();
     println!(
         "Private checked create: inode {ino}, {} unchanged claims, {} current and {} staged charged reads; duplicate refused with zero writes and flushes",
-        current.claims.len(),
-        current.charged_reads,
+        initial_claims,
+        initial_reads,
         create_reads,
     );
     match step {
@@ -1003,6 +1040,47 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         }
         _ => {}
     }
+}
+
+fn strict_copy_check_predicted_inode(
+    current: &crate::ownership::Ownership,
+    observed: &crate::ownership::Ownership,
+    index: usize,
+    predicted: crate::ownership::InodeOwner,
+) {
+    assert_eq!(observed.inodes.len(), current.inodes.len());
+    assert_eq!(observed.inodes[index], predicted);
+    assert_eq!(observed.inodes[..index], current.inodes[..index]);
+    assert_eq!(observed.inodes[index + 1..], current.inodes[index + 1..]);
+}
+
+fn strict_copy_check_committed_ownership(
+    fs: &Filesystem,
+    context: &MountOperation<'_>,
+    dev: &Device,
+    predicted: &crate::ownership::Ownership,
+    phase: &str,
+) {
+    let counts = dev.counts();
+    let stamp = context.operation.stamp().unwrap();
+    let observed = crate::ownership::build_in_operation(
+        fs,
+        &BlockBuffer::new(fs.sb.block_size()),
+        crate::fs::STRICT_COPY_OWNERSHIP_LIMITS,
+        &context.operation,
+    )
+    .unwrap();
+    assert_eq!(observed.inodes, predicted.inodes);
+    assert_eq!(observed.claims, predicted.claims);
+    assert_eq!(observed.tree_records, predicted.tree_records);
+    context.operation.check(stamp).unwrap();
+    assert_eq!(dev.counts()[1..3], counts[1..3]);
+    println!(
+        "Strict ownership carried {phase}: epoch={} allocated_inodes={} claims={}",
+        context.operation.status().epoch,
+        predicted.inodes.len(),
+        predicted.claims.len(),
+    );
 }
 
 /// Predict the single new inode on the verified, initialized linear profile.
