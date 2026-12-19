@@ -95,6 +95,16 @@ fn save(dir: &Path, name: &str, output: Output) {
 
 #[cfg(unix)]
 fn check_reference_image(image: &str, dir: &Path, phase: &str) -> (u64, u32, u32, u32) {
+    check_reference_image_with_state(image, dir, phase, fs_ext4::superblock::EXT4_VALID_FS)
+}
+
+#[cfg(unix)]
+fn check_reference_image_with_state(
+    image: &str,
+    dir: &Path,
+    phase: &str,
+    expected_state: u16,
+) -> (u64, u32, u32, u32) {
     let report = oracle("e2fsck").args(["-fn", image]).judged();
     fs::write(dir.join(format!("{phase}.e2fsck.txt")), report.report()).unwrap();
     report.clean(phase);
@@ -113,7 +123,8 @@ fn check_reference_image(image: &str, dir: &Path, phase: &str) -> (u64, u32, u32
         (sb.encoding_id().unwrap(), sb.encoding_flags().unwrap()),
         (1, 1)
     );
-    assert!(sb.is_clean() && fs.csum.verify_superblock(&sb.raw));
+    assert_eq!(sb.state, expected_state);
+    assert!(fs.csum.verify_superblock(&sb.raw));
     let journal = jbd2::read_superblock(&fs).unwrap().unwrap();
     assert!(journal.is_clean() && journal.uses_64bit() && journal.uses_csum_v3());
     let [group] = fs.groups.as_slice() else {
@@ -358,8 +369,17 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
     }
     let reference_image = fs::read(dir.join(format!("{reference}.img"))).unwrap();
     let reference = Superblock::parse(reference_image[1024..2048].to_vec()).unwrap();
-    let (blocks, inodes, group_blocks, group_inodes) =
-        check_reference_image(recovered, dir, &format!("recovered-{phase}"));
+    // Linux clears RECOVER on this image and preserves the state left by the failed mount.
+    let expected_state = match recovery {
+        ContentRecovery::FailedCheckedWrite => dirty.state,
+        _ => fs_ext4::superblock::EXT4_VALID_FS,
+    };
+    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image_with_state(
+        recovered,
+        dir,
+        &format!("recovered-{phase}"),
+        expected_state,
+    );
     assert_eq!(
         (blocks, inodes),
         (reference.free_blocks_count, reference.free_inodes_count)

@@ -189,9 +189,14 @@ The saved failure image differs from its pre-write state only in journal
 log blocks. The cursor remains zero and the filesystem recovery marker
 stays set. The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 recovers a copy in Linux and compares warm and cold sparse readback with
-the Linux-created reference. Exact-source verification is pending at push.
+the Linux-created reference. The first run recovered the expected bytes
+and cleared RECOVER, with all five checker passes clean. Linux preserved
+the already-unset clean state bit. The comparison now checks that state
+explicitly and validates the superblock checksum and cleared RECOVER.
+Exact-source verification of the corrected comparison is pending at push.
 Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-failed-write-ownership/`.
+[Initial VM run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50470050823) · [Retained evidence](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50470050823/artifacts/17303010991)
 
 ### One ownership view through private create, resize and write
 
