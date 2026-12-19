@@ -614,11 +614,10 @@ enum StrictCopyStep {
 }
 
 fn strict_copy_checked_mount_step(step: StrictCopyStep) {
-    use crate::extent::ownership::Role as ExtentRole;
     use crate::fs::STRICT_COPY_OWNERSHIP_LIMITS;
     use crate::inode_roles::Role;
     use crate::jbd2::read_checked_recovery_superblock;
-    use crate::ownership::{build_in_operation, InodeOwner, Owner};
+    use crate::ownership::{build_in_operation, InodeOwner};
     use std::io::Write;
 
     const PARENT: &[u8] = b"/fold_small";
@@ -807,10 +806,13 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         let write_started = std::time::Instant::now();
         let (buf, size) = strict_copy_stage_write(&fs, &context, child_ref, &expected).unwrap();
         assert_eq!(size, GROWN_SIZE);
-        let (inode, _) = fs.buffered_inode_verified(&buf, ino).unwrap();
-        let first = fs.map_inode_logical(&inode, 0).unwrap().unwrap();
-        let second = fs.map_inode_logical(&inode, 1).unwrap().unwrap();
-        assert_ne!(first, second);
+        let reads = dev.counts()[0];
+        let (updated, new_claims, [first, second]) =
+            strict_copy_predict_write_ownership(&fs, &buf, &staged, index);
+        println!(
+            "Strict ownership scoped write: inode={ino} added_blocks=2 metadata_reads=4 device_reads={}",
+            dev.counts()[0] - reads,
+        );
         let block_size = fs.sb.block_size() as usize;
         let (prefix, tail) = expected.split_at(block_size);
         assert_eq!(buf.dirty[&first], prefix);
@@ -822,42 +824,15 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         let written = strict_copy_measure_scan(&dev, "write_overlay", || {
             build_in_operation(&fs, &buf, STRICT_COPY_OWNERSHIP_LIMITS, &context.operation)
         });
-        staged.inodes[index].sectors = sectors;
+        let unchanged_claims = staged.claims.len();
+        let expected_records = staged.tree_records + new_claims.len();
+        let mut predicted_claims = staged.claims.clone();
+        predicted_claims.extend(new_claims);
+        predicted_claims.sort_unstable_by_key(|claim| (claim.start, claim.end));
+        staged.inodes[index] = updated;
         assert_eq!(written.inodes, staged.inodes);
-        // A contiguous allocation may be represented by one extent.
-        let mut blocks = Vec::new();
-        let existing_claims = written.claims.iter().filter(|claim| {
-            let Owner::Inode {
-                ino: owner,
-                generation,
-                role: Role::Regular,
-                storage:
-                    ExtentRole::Data {
-                        logical,
-                        unwritten: false,
-                    },
-            } = claim.owner
-            else {
-                return true;
-            };
-            if owner != ino {
-                return true;
-            }
-            assert_eq!(generation, child.generation);
-            assert!((1..=2).contains(&(claim.end - claim.start)));
-            blocks.extend(
-                (claim.start..claim.end)
-                    .enumerate()
-                    .map(|(offset, block)| (logical + offset as u64, block)),
-            );
-            false
-        });
-        assert!(
-            existing_claims.eq(staged.claims.iter()),
-            "write changed existing block claims"
-        );
-        blocks.sort_unstable();
-        assert_eq!(blocks, [(0, first), (1, second)]);
+        assert_eq!(written.claims, predicted_claims);
+        assert_eq!(written.tree_records, expected_records);
 
         context.operation.check(stamp).unwrap();
         assert_eq!(dev.counts()[1..3], before[1..3]);
@@ -877,7 +852,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         assert_eq!((alias.inode, alias.name.as_slice()), (ino, NAME));
         println!(
             "Private checked content write: inode {ino} generation {}, size {size}, sectors {sectors}, two new data blocks, {} unchanged claims, {} staged charged reads",
-            child.generation, staged.claims.len(), written.charged_reads,
+            child.generation, unchanged_claims, written.charged_reads,
         );
         staged = written;
     }
@@ -1031,6 +1006,143 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         }
         _ => {}
     }
+}
+
+/// Predict the one-group sparse write's ownership changes from its dirty
+/// metadata and a complete pre-write view. The full scan still gates the test.
+fn strict_copy_predict_write_ownership(
+    fs: &Filesystem,
+    buf: &BlockBuffer,
+    current: &crate::ownership::Ownership,
+    index: usize,
+) -> (
+    crate::ownership::InodeOwner,
+    Vec<crate::ownership::Claim>,
+    [u64; 2],
+) {
+    use crate::extent::{ownership::Role as ExtentRole, Extent, ExtentHeader, EXT4_EXT_NODE_SIZE};
+    use crate::inode_roles::{Role, Storage};
+    use crate::ownership::{Claim, InodeOwner, Owner};
+
+    let before = current.inodes[index];
+    assert_eq!(before.role, Role::Regular);
+    assert_eq!(before.storage, Storage::Extents { depth: 0 });
+    assert_eq!((before.size, before.sectors, before.links), (5123, 0, 1));
+    let (inode_block, offset) = bgd::locate_inode(&fs.sb, &fs.groups, before.ino).unwrap();
+    let table = fs.read_block(inode_block).unwrap();
+    let staged_table = &buf.dirty[&inode_block];
+    let offset = offset as usize;
+    let end = offset + usize::from(fs.sb.inode_size);
+    assert_eq!(&staged_table[..offset], &table[..offset]);
+    assert_eq!(&staged_table[end..], &table[end..]);
+    let old_raw = &table[offset..end];
+    let old = Inode::parse(old_raw).unwrap();
+    assert!(fs.csum.verify_inode(before.ino, old.generation, old_raw));
+    assert!(old.is_file() && old.has_extents() && !old.has_inline_data());
+    assert_eq!(old.generation, before.generation);
+    assert_eq!(
+        (old.size, old.blocks, old.links_count),
+        (before.size, before.sectors, before.links)
+    );
+    let old_root = ExtentHeader::parse(&old.block).unwrap();
+    assert!(old_root.is_leaf());
+    assert_eq!(old_root.entries, 0);
+
+    let (inode, _) = fs.buffered_inode_verified(buf, before.ino).unwrap();
+    assert!(inode.is_file() && inode.has_extents() && !inode.has_inline_data());
+    assert_eq!(inode.generation, before.generation);
+    assert_eq!(
+        (inode.size, inode.blocks, inode.links_count),
+        (before.size, 16, before.links)
+    );
+    let root = ExtentHeader::parse(&inode.block).unwrap();
+    assert!(root.is_leaf() && (1..=2).contains(&root.entries));
+    let mut claims = Vec::new();
+    let mut blocks = Vec::new();
+    for i in 1..=usize::from(root.entries) {
+        let offset = i * EXT4_EXT_NODE_SIZE;
+        let extent = Extent::parse(&inode.block[offset..offset + EXT4_EXT_NODE_SIZE]).unwrap();
+        assert!(!extent.uninitialized && (1..=2).contains(&extent.length));
+        assert_eq!(extent.logical_block as usize, blocks.len());
+        let start = extent.physical_block;
+        let end = start + u64::from(extent.length);
+        assert!(start > 0 && end <= fs.sb.blocks_count);
+        let next = current.claims.partition_point(|claim| claim.end <= start);
+        assert!(current
+            .claims
+            .get(next)
+            .is_none_or(|claim| end <= claim.start));
+        blocks.extend(start..end);
+        claims.push(Claim {
+            start,
+            end,
+            owner: Owner::Inode {
+                ino: before.ino,
+                generation: before.generation,
+                role: Role::Regular,
+                storage: ExtentRole::Data {
+                    logical: u64::from(extent.logical_block),
+                    unwritten: false,
+                },
+            },
+        });
+    }
+    let [first, second]: [u64; 2] = blocks.try_into().unwrap();
+    assert_ne!(first, second);
+
+    let live_sb = fs.read_block(0).unwrap();
+    let read_sb = |block: &[u8]| {
+        let sb = Superblock::parse(block[1024..2048].to_vec()).unwrap();
+        assert!(fs.csum.verify_superblock(&sb.raw));
+        sb
+    };
+    let before_sb = read_sb(&live_sb);
+    let after_sb = read_sb(&buf.dirty[&0]);
+    assert_eq!(after_sb.free_blocks_count + 2, before_sb.free_blocks_count);
+    assert_eq!(after_sb.free_inodes_count, before_sb.free_inodes_count);
+
+    let (descriptor, offset) = fs.sb.descriptor_location(0);
+    let live_descriptor = fs.read_block(descriptor).unwrap();
+    let read_group = |block: &[u8]| {
+        let raw = &block[offset..offset + 64];
+        assert!(fs.csum.verify_bgd(0, raw, 64));
+        BlockGroupDescriptor::parse(raw, 64).unwrap()
+    };
+    let before_group = read_group(&live_descriptor);
+    let after_group = read_group(&buf.dirty[&descriptor]);
+    assert_eq!(
+        after_group.free_blocks_count + 2,
+        before_group.free_blocks_count
+    );
+    assert_eq!(
+        after_group.free_inodes_count,
+        before_group.free_inodes_count
+    );
+    assert_eq!(after_group.block_bitmap, before_group.block_bitmap);
+    let bitmap_block = before_group.block_bitmap;
+    let mut bitmap = fs.read_block(bitmap_block).unwrap();
+    let coverage = (fs.sb.blocks_per_group as usize).div_ceil(8);
+    let checksum = |bitmap: &[u8]| crate::checksum::linux_crc32c(fs.csum.seed, &bitmap[..coverage]);
+    assert_eq!(checksum(&bitmap), before_group.block_bitmap_csum);
+    for block in [first, second] {
+        let bit = (block - u64::from(fs.sb.first_data_block)) as u32;
+        assert!(!crate::alloc::bit_is_set(&bitmap, bit));
+        bitmap[bit as usize / 8] |= 1 << (bit % 8);
+    }
+    assert_eq!(buf.dirty[&bitmap_block], bitmap);
+    assert_eq!(checksum(&bitmap), after_group.block_bitmap_csum);
+
+    let mut touched = [0, descriptor, bitmap_block, inode_block, first, second];
+    touched.sort_unstable();
+    assert_eq!(buf.dirty.keys().copied().collect::<Vec<_>>(), touched);
+    (
+        InodeOwner {
+            sectors: inode.blocks,
+            ..before
+        },
+        claims,
+        [first, second],
+    )
 }
 
 fn strict_copy_measure_scan(

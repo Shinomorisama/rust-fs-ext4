@@ -12,16 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify the ownership changes from one checked write.**
-Recover the exact-source [occupancy comparison](#ownership-scan-cost-at-two-inode-occupancies)
+**Next `do next` · verify the scoped ownership changes from one checked create.**
+Recover the exact-source [write ownership comparison](#scoped-ownership-prediction-for-one-checked-write)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing occupancy evidence as the batch. After it
-passes, use the measured fixture pair to check one write against a complete
-ownership view. Identify the current inode and the two new blocks in the
-transaction, then compare the predicted changes with the full staged scan.
-Record the reads needed for the scoped checks separately from the full
-scan. Keep public casefold write refusal. Stop after the single-write
-comparison.
+Resolve any failed or missing write evidence as the batch. After it passes,
+use the same two fixtures to predict the single inode allocation for one
+guarded empty create. Check its inode bitmap, group and filesystem counts,
+and the selected linear parent. Compare the predicted inode and unchanged
+block claims with the full staged scan. Keep public casefold write refusal.
+Stop after the single-create comparison.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | **Active.** Clean finish, failed-flush refusal and separate callbacks passed in the Linux VM. The fixed-geometry ownership scan comparison is pending at push. Admission remains open. |
+| 6 | Recover interruptions and admit writes safely | **Active.** Clean finish, failed-flush refusal, separate callbacks and fixed-geometry ownership measurements passed in the Linux VM. One scoped write prediction matched the full scan locally. Exact-source comparison is pending at push. Admission remains open. |
 | 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
 
 ## Route to a working card
@@ -176,6 +175,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Scoped ownership prediction for one checked write
+
+The diagnostic reads the current inode-table block, allocation bitmap,
+group descriptor and superblock. It derives the new ownership from the
+staged inode and inline extents, verifies the two block allocations,
+checks that they do not overlap existing owners, and accounts for every
+dirty block in the transaction. It predicts the changed inode record and
+new block claims, then compares the complete result with the full staged
+scan before the verified buffer can commit.
+
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+repeats the check at both inode occupancies and records scoped metadata
+requests, device reads and full-scan charged reads separately. Both Linux
+readback comparisons remain in place. Exact-source comparison is pending
+at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-write-ownership-delta/`.
+
 ### Ownership scan cost at two inode occupancies
 
 The focused Linux workflow clones the original strict image and adds
@@ -190,8 +206,12 @@ microseconds. They also record the charged reads, device reads and time
 for the clean preflight and each staged ownership scan. The clean
 preflight uses the same scan as admission on its own read-only view.
 The timings are single observations using an in-memory device on the same
-runner. Exact-source evidence is pending at push. Local results are under
+runner. The exact-source comparison passed for `06197b1`. At 1,020 and
+1,244 allocated inodes, mount device reads were 75 and 89. The write scan
+charged 1,030 and 1,254 reads, with no device read callbacks from either
+scan. Local results are under
 `casefold-evidence/checked-recovery-admission/strict-ownership-occupancy/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50446353588) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50446353588/artifacts/17293070820) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50446353653)
 
 ### The private checked copy keeps identity across callbacks
 

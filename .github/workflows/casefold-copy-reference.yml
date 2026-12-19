@@ -169,6 +169,7 @@ jobs:
             for prefix in . occupancy-high; do
               grep -q '^Strict ownership scan clean_preflight:' "$prefix/admission-plan.log"
               grep -q '^Strict ownership mount:' "$prefix/copy-content-plan.log"
+              grep -q '^Strict ownership scoped write: .*added_blocks=2 metadata_reads=4 ' "$prefix/copy-content-plan.log"
               grep -q '^Strict ownership scan write_overlay:' "$prefix/copy-content-plan.log"
               grep -q '^Strict ownership checked write:' "$prefix/copy-content-plan.log"
             done
