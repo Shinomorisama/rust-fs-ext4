@@ -543,7 +543,7 @@ fn strict_copy_checked_mount_releases_the_clean_fixture() {
     let original = std::fs::read(fixture).unwrap();
     let dev = strict_content_device(&original, true);
     let recover = features::Incompat::RECOVER.bits();
-    let fs = Filesystem::mount_strict_copy_checked(dev.clone(), PARENT).unwrap();
+    let (fs, _) = Filesystem::mount_strict_copy_checked(dev.clone(), PARENT).unwrap();
     assert_eq!(dev.counts()[1..3], [2, 2]);
     assert!(!fs.sb.is_clean());
     assert_ne!(fs.sb.feature_incompat & recover, 0);
@@ -614,8 +614,10 @@ fn strict_copy_checked_mount_creates_one_empty_file() {
     strict_copy_checked_mount_step(StrictCopyStep::Create);
 }
 
-#[test]
-fn strict_copy_callback_session_checks_mount_and_release() {
+fn open_strict_copy_callbacks(
+    device: &Arc<Device>,
+    with_flush: bool,
+) -> Result<StrictCallbackSession<Arc<Device>>> {
     use crate::capi::fs_ext4_blockdev_cfg_t;
     use std::ffi::c_void;
 
@@ -636,24 +638,26 @@ fn strict_copy_callback_session_checks_mount_and_release() {
         i32::from(device.flush().is_err())
     }
 
+    let cfg = fs_ext4_blockdev_cfg_t {
+        context: std::ptr::null_mut(),
+        size_bytes: device.size_bytes(),
+        block_size: 0,
+        read: Some(read),
+        write: Some(write),
+        flush: with_flush.then_some(flush),
+    };
+    unsafe { StrictCallbackSession::mount(Box::new(device.clone()), cfg, b"/fold_small") }
+}
+
+#[test]
+fn strict_copy_callback_session_checks_mount_and_release() {
     let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
         .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
     let original = std::fs::read(fixture).unwrap();
-    let open = |device: &Arc<Device>, with_flush: bool| {
-        let cfg = fs_ext4_blockdev_cfg_t {
-            context: std::ptr::null_mut(),
-            size_bytes: device.size_bytes(),
-            block_size: 0,
-            read: Some(read),
-            write: Some(write),
-            flush: with_flush.then_some(flush),
-        };
-        unsafe { StrictCallbackSession::mount(Box::new(device.clone()), cfg, b"/fold_small") }
-    };
     let recover = features::Incompat::RECOVER.bits();
 
     let device = strict_content_device(&original, true);
-    let mounted = open(&device, true).unwrap();
+    let mounted = open_strict_copy_callbacks(&device, true).unwrap();
     assert_eq!(Arc::strong_count(&device), 2);
     assert_eq!(device.counts()[1..3], [2, 2]);
     assert_ne!(
@@ -673,7 +677,7 @@ fn strict_copy_callback_session_checks_mount_and_release() {
 
     for finish_flush in [false, true] {
         let device = strict_content_device(&original, true);
-        let mounted = open(&device, true).unwrap();
+        let mounted = open_strict_copy_callbacks(&device, true).unwrap();
         assert_eq!(Arc::strong_count(&device), 2);
         let marked = device.bytes();
         device.fail_flush.store(3, Ordering::SeqCst);
@@ -699,7 +703,7 @@ fn strict_copy_callback_session_checks_mount_and_release() {
     crate::journal_apply::set_needs_recovery_in(&mut pending[1024..2048], true);
     let device = strict_content_device(&pending, true);
     assert!(matches!(
-        open(&device, true),
+        open_strict_copy_callbacks(&device, true),
         Err(Error::Unsupported(
             "strict copy requires a clean casefold profile"
         ))
@@ -710,12 +714,89 @@ fn strict_copy_callback_session_checks_mount_and_release() {
 
     let device = strict_content_device(&original, true);
     assert!(
-        matches!(open(&device, false), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
+        matches!(open_strict_copy_callbacks(&device, false), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
     );
     assert_eq!(device.counts()[..3], [0, 0, 0]);
     assert_eq!(Arc::strong_count(&device), 1);
     assert!(device.bytes() == original);
     println!("Strict callback session: byte-identical finish, faults retained recovery with zero cleanup writes, refusals performed zero writes or flushes, context released");
+}
+
+#[test]
+fn strict_copy_callback_session_creates_a_bound_file() {
+    use crate::jbd2::read_checked_recovery_superblock;
+    use std::io::Write;
+
+    const NAME: &[u8] = b"Copy-Probe.bin";
+    const ALIAS: &[u8] = b"copy-probe.bin";
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
+    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let original = std::fs::read(fixture).unwrap();
+    let device = strict_content_device(&original, true);
+    let mounted = open_strict_copy_callbacks(&device, true).unwrap();
+    let journal = || {
+        read_checked_recovery_superblock(&mounted.fs)
+            .unwrap()
+            .unwrap()
+    };
+    let sequence = journal().sequence;
+
+    let before = device.counts();
+    assert!(matches!(
+        mounted.fs.apply_create("/fold_small/Copy-Probe.bin", 0o644),
+        Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
+    ));
+    let active = mounted.fs.chmod_operation().unwrap();
+    assert!(matches!(
+        mounted.create(NAME, 0o644),
+        Err(Error::Unsupported("filesystem operation already active"))
+    ));
+    drop(active);
+    assert_eq!(device.counts()[1..3], before[1..3]);
+
+    let child = mounted.create(NAME, 0o644).unwrap();
+    let generation = child.generation.unwrap();
+    let after = device.counts();
+    assert!(after[1] > before[1] && after[2] > before[2]);
+    assert!(matches!(
+        mounted.create(ALIAS, 0o644),
+        Err(Error::AlreadyExists)
+    ));
+    assert_eq!(device.counts()[1..3], after[1..3]);
+    let committed = journal();
+    assert_eq!(
+        (committed.sequence, committed.start),
+        (sequence.wrapping_add(1), 0)
+    );
+
+    mounted.finish().unwrap();
+    assert_eq!(Arc::strong_count(&device), 1);
+    device.writable.store(false, Ordering::SeqCst);
+    let cold = Filesystem::mount_lazy(device.clone()).unwrap();
+    assert!(cold.sb.is_clean());
+    assert_eq!(
+        cold.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    let parent = cold.lookup_path_bytes(b"/fold_small").unwrap();
+    for name in [ALIAS, NAME] {
+        let entry = cold.lookup_entry_at(parent, name).unwrap();
+        assert_eq!((entry.inode, entry.name.as_slice()), (child.ino, NAME));
+    }
+    let attr = cold.stat_ino(child).unwrap();
+    assert!(attr.is_file());
+    assert_eq!((attr.size, attr.blocks, attr.links_count), (0, 0, 1));
+    assert!(matches!(
+        cold.stat_ino(InodeRef::new(child.ino, generation.wrapping_add(1))),
+        Err(Error::Stale)
+    ));
+
+    let path = std::path::Path::new(&output).join("driver-callback-create.img");
+    let mut file = std::fs::File::create_new(path).unwrap();
+    file.write_all(&device.bytes()).unwrap();
+    file.sync_all().unwrap();
+    println!("Strict callback create: inode {} generation {generation}, one transaction, duplicate refused with zero writes and flushes", child.ino);
 }
 
 enum StrictCopyStep {
@@ -783,7 +864,7 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
     let original = std::fs::read(&fixture).unwrap();
     let dev = strict_content_device(&original, true);
     let start = std::time::Instant::now();
-    let fs = Filesystem::mount_strict_copy_checked(dev.clone(), PARENT).unwrap();
+    let (fs, parent_ref) = Filesystem::mount_strict_copy_checked(dev.clone(), PARENT).unwrap();
     println!(
         "Strict ownership mount: blocks={} inodes={} allocated_inodes={} allocated_blocks={} device_reads={} elapsed_us={}",
         fs.sb.blocks_count,
@@ -802,9 +883,8 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
 
     let mut context = fs.chmod_operation().unwrap();
     let stamp = context.operation.stamp().unwrap();
-    let parent = fs.lookup_path_bytes(PARENT).unwrap();
+    let parent = parent_ref.ino;
     let (dir, _) = fs.read_inode_verified(parent).unwrap();
-    let parent_ref = InodeRef::new(parent, dir.generation);
     assert!(fs.linear_create_data_block(&dir).unwrap().is_some());
     let mut current = strict_copy_measure_scan(&dev, "create_current", || {
         build_in_operation(

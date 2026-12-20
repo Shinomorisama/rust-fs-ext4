@@ -45,11 +45,12 @@ impl Drop for MountOperation<'_> {
     }
 }
 
-/// A callback-backed strict casefold session with a restricted lifecycle.
+/// A callback-backed strict casefold session restricted to the admitted parent.
 #[allow(dead_code)] // Exercised by the private copy comparison.
 struct StrictCallbackSession<T> {
     // Drop the filesystem before the callback context it borrows.
     fs: Filesystem,
+    parent: InodeRef,
     _context: Box<T>,
 }
 
@@ -65,11 +66,36 @@ impl<T: Send + Sync> StrictCallbackSession<T> {
         cfg.context = std::ptr::from_mut(context.as_mut()).cast();
         let dev = unsafe { crate::capi::writable_callback_device(&cfg, true) }
             .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
-        let fs = Filesystem::mount_strict_copy_checked(dev, parent)?;
+        let (fs, parent) = Filesystem::mount_strict_copy_checked(dev, parent)?;
         Ok(Self {
             fs,
+            parent,
             _context: context,
         })
+    }
+
+    fn create(&self, name: &[u8], mode: u16) -> Result<InodeRef> {
+        let mut context = self.fs.chmod_operation()?;
+        let plan = self.fs.plan_create_at(self.parent, name, mode)?;
+        // Require the checked linear validator and refuse staged directory growth.
+        if plan.linear_entry.is_none() {
+            return Err(Error::Unsupported(
+                "strict copy create requires in-place insertion",
+            ));
+        }
+        let (staged, _) = self.fs.buffered_inode_verified(&plan.buf, plan.ino)?;
+        let child = InodeRef::new(plan.ino, staged.generation);
+        self.fs.commit_create_in(&mut context, plan)?;
+
+        // The transaction is durable. If readback fails, retire the session
+        // without reporting a successful create or clearing recovery at finish.
+        let mut readback = EffectFailure {
+            failed: &self.fs.operation_failed,
+            complete: false,
+        };
+        self.fs.stat_ino(child)?;
+        readback.complete = true;
+        Ok(child)
     }
 
     fn flush(&self) -> Result<()> {

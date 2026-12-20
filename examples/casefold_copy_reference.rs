@@ -275,8 +275,8 @@ fn prepare_ownership_occupancy(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn compare_checked_create(dir: &Path) {
-    let phase = "driver-checked-create";
+fn compare_checked_create(dir: &Path, route: &str) {
+    let phase = format!("driver-{route}-create");
     let path = dir.join(format!("{phase}.img"));
     let image = path.to_str().unwrap();
     let released = fs::read(image).unwrap();
@@ -284,14 +284,14 @@ fn compare_checked_create(dir: &Path) {
     let sb = Superblock::parse(input[1024..2048].to_vec()).unwrap();
     save(
         dir,
-        phase,
+        &phase,
         guest_kernel_read(image, &content_guest("empty")),
     );
     assert_eq!(
         fs::read(dir.join(format!("{phase}.json"))).unwrap(),
         fs::read(dir.join("empty.json")).unwrap()
     );
-    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, phase);
+    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, &phase);
     assert_eq!(
         (blocks, inodes),
         (sb.free_blocks_count, sb.free_inodes_count - 1)
@@ -299,7 +299,7 @@ fn compare_checked_create(dir: &Path) {
     assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
     assert!(fs::read(image).unwrap() == released);
     fs::write(
-        dir.join("checked-create.sha256"),
+        dir.join(format!("{route}-create.sha256")),
         format!(
             "{}  fixture.img\n{}  {phase}.img\n",
             sha256_hex(&input),
@@ -307,7 +307,7 @@ fn compare_checked_create(dir: &Path) {
         ),
     )
     .unwrap();
-    println!("Linux verifies one empty file after the private checked create and release");
+    println!("Linux verifies one empty file after the private {route} create and release");
 }
 
 #[cfg(unix)]
@@ -620,7 +620,7 @@ fn main() {
         Some("--prepare-ownership-occupancy") => return prepare_ownership_occupancy(&dir),
         Some("--compare-ownership-occupancy") => {
             let high = dir.join("occupancy-high");
-            compare_checked_create(&high);
+            compare_checked_create(&high, "checked");
             return compare_copy_step(&high, CopyComparison::CreateGrowWrite);
         }
         Some("--journaled-content") => return compare_driver_content(&dir),
@@ -639,7 +639,8 @@ fn main() {
         Some("--sparse-grow") => return compare_copy_step(&dir, CopyComparison::SparseGrow),
         Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),
         Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),
-        Some("--checked-create") => return compare_checked_create(&dir),
+        Some("--checked-create") => return compare_checked_create(&dir, "checked"),
+        Some("--callback-create") => return compare_checked_create(&dir, "callback"),
         Some("--create-grow") => return compare_copy_step(&dir, CopyComparison::CreateGrow),
         Some("--copy-content") => return compare_copy_step(&dir, CopyComparison::CreateGrowWrite),
         Some("--copy-timestamp") => {

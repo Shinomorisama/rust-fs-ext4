@@ -774,7 +774,10 @@ impl Filesystem {
     /// Enter a private checked session from a clean strict casefold image.
     /// The caller holds exclusive backing-device access through finish or failure.
     #[allow(dead_code)] // Exercised by the private copy comparison.
-    fn mount_strict_copy_checked(dev: Arc<dyn BlockDevice>, parent: &[u8]) -> Result<Self> {
+    fn mount_strict_copy_checked(
+        dev: Arc<dyn BlockDevice>,
+        parent: &[u8],
+    ) -> Result<(Self, InodeRef)> {
         use crate::features::{Compat, Incompat, RoCompat};
         use crate::superblock::{CasefoldEncoding, EXT4_VALID_FS};
         use std::sync::atomic::Ordering::SeqCst;
@@ -854,6 +857,7 @@ impl Filesystem {
             });
         }
         crate::dir::parse_block_verified(&data, true, parent, inode.generation, &fs.csum)?;
+        let parent = InodeRef::new(parent, inode.generation);
 
         let writer = crate::journal_writer::JournalWriter::open(&fs)?
             .ok_or(Error::Corrupt("strict copy journal writer is absent"))?
@@ -867,7 +871,7 @@ impl Filesystem {
         fs.mark_not_clean_once()?;
         fs.set_recovery_marker(true)?;
         fs.operation_failed.store(false, SeqCst);
-        Ok(fs)
+        Ok((fs, parent))
     }
 
     /// Finish a checked mount, propagating flush errors. Dropping a handle does

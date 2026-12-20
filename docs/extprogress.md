@@ -12,15 +12,16 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · qualify one generation-bound create through the private callback session.**
-Recover the exact-source [callback lifecycle result](#the-private-session-owns-callbacks-through-release)
+**Next `do next` · qualify one generation-bound sparse resize through the private callback session.**
+Recover the exact-source [callback create result](#the-private-callback-create-returns-a-bound-inode)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing evidence as the batch. After it passes, add
-one restricted in-place regular-file create on the admitted small casefold
-parent. Hold the operation guard from validation through commit and
-attribute readback. Return the inode and generation together. Verify
-duplicate refusal, preserved spelling and cold Linux readback after clean
-finish. Keep public casefold write refusal. Stop after this one create.
+Resolve any failed or missing evidence as the batch. After it passes,
+reuse the checked sparse resize proof to grow the empty file created in
+the same private session to 5,123 bytes. Hold the operation guard from
+generation validation through commit and attribute readback. Verify that
+a mismatched generation refuses with zero writes or flushes and that
+cold Linux reads 5,123 zero bytes with no data blocks allocated. Keep
+public casefold write refusal. Stop after this one resize.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,7 +48,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The private callback-backed lifecycle passed locally. Exact-source comparison is pending at push. Writable casefold and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The private callback-backed lifecycle passed in the Linux VM. The private create now returns a generation-bound inode. Exact-source create comparison is pending at push. Writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -175,6 +176,25 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The private callback create returns a bound inode
+
+The private callback session retains the admitted parent inode and its
+generation. One operation guard covers name lookup, staging, validation,
+journal commit and attribute readback. Only a plan covered by the existing
+in-place linear create validator can commit. The returned inode and
+generation come from the staged child and are verified on readback. A
+readback failure retires the session and leaves recovery set for the next
+owner. The public create entry continues to refuse casefold writes.
+
+The focused test creates one empty regular file, refuses an equivalent
+name and a contending request with zero writes or flushes, and checks
+that the returned generation survives release. The same-run Linux guest
+opens the alias first, checks the single stored spelling and compares the
+released image with Linux's own empty create. It verifies one inode debit,
+zero block debit, a clean journal and all five filesystem checker passes.
+Exact-source Linux VM verification is pending at push. Local evidence is
+under `casefold-evidence/checked-recovery-admission/strict-callback-create/`.
+
 ### The private session owns callbacks through release
 
 The restricted Rust session uses the same writable callback bridge as
@@ -191,8 +211,9 @@ writes or flushes, and a missing flush callback performs no I/O. The test
 checks that the context is retained while mounted and released on every
 outcome. The private type exposes mount, flush and finish within Rust.
 The existing C handle and volume-wide write refusal retain their behavior.
-Exact-source Linux VM verification is pending at push. Local evidence is
-under `casefold-evidence/checked-recovery-admission/strict-callback-session/`.
+Exact-source Linux VM verification passed for `955ed6e`. Local evidence
+is under `casefold-evidence/checked-recovery-admission/strict-callback-session/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50575583597) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50575583597/artifacts/17345880319)
 
 ### The Windows copy boundary for a private casefold probe
 
