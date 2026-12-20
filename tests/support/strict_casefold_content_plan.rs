@@ -888,15 +888,26 @@ fn strict_copy_callback_session_grows_the_bound_file() {
 
 #[test]
 fn strict_copy_callback_session_writes_the_bound_file() {
-    strict_copy_callback_write(false);
+    strict_copy_callback_copy(CallbackCopyStep::Write);
 }
 
 #[test]
 fn strict_copy_callback_session_sets_the_bound_file_mtime() {
-    strict_copy_callback_write(true);
+    strict_copy_callback_copy(CallbackCopyStep::ModificationTime);
 }
 
-fn strict_copy_callback_write(update_mtime: bool) {
+#[test]
+fn strict_copy_callback_session_flushes_and_releases_the_copy() {
+    strict_copy_callback_copy(CallbackCopyStep::FlushAndRelease);
+}
+
+enum CallbackCopyStep {
+    Write,
+    ModificationTime,
+    FlushAndRelease,
+}
+
+fn strict_copy_callback_copy(step: CallbackCopyStep) {
     use crate::jbd2::read_checked_recovery_superblock;
     use std::io::Write;
 
@@ -944,7 +955,7 @@ fn strict_copy_callback_write(update_mtime: bool) {
         (after_sb.free_blocks_count, after_sb.free_inodes_count),
         (before_sb.free_blocks_count - 2, before_sb.free_inodes_count)
     );
-    let before_mtime = if update_mtime {
+    let before_mtime = if !matches!(step, CallbackCopyStep::Write) {
         let (seconds, nanos) = STRICT_COPY_MTIME;
         let inode = mounted.fs.stat_ino(child).unwrap();
         assert_ne!((inode.mtime, inode.mtime_nsec), STRICT_COPY_MTIME);
@@ -988,16 +999,51 @@ fn strict_copy_callback_write(update_mtime: bool) {
     } else {
         None
     };
+    let recover = features::Incompat::RECOVER.bits();
+    let before_flush = if matches!(step, CallbackCopyStep::FlushAndRelease) {
+        let journal = read_checked_recovery_superblock(&mounted.fs)
+            .unwrap()
+            .unwrap();
+        assert!(journal.is_clean());
+        let sb = Superblock::read(device.as_ref()).unwrap();
+        assert_ne!(sb.feature_incompat & recover, 0);
+        assert!(!sb.is_clean());
+        let bytes = device.bytes();
+        let counts = device.counts();
+
+        mounted.flush().unwrap();
+        assert_eq!(device.counts()[1..3], [counts[1], counts[2] + 1]);
+        assert!(device.bytes() == bytes);
+        let flushed = read_checked_recovery_superblock(&mounted.fs)
+            .unwrap()
+            .unwrap();
+        assert_eq!((flushed.sequence, flushed.start), (journal.sequence, 0));
+        let sb = Superblock::read(device.as_ref()).unwrap();
+        assert_ne!(sb.feature_incompat & recover, 0);
+        assert!(!sb.is_clean());
+        Some((bytes, journal.sequence))
+    } else {
+        None
+    };
+    let before_finish = device.counts();
     mounted.finish().unwrap();
+    assert_eq!(
+        device.counts()[1..3],
+        [before_finish[1] + 2, before_finish[2] + 3]
+    );
     assert_eq!(Arc::strong_count(&device), 1);
+    let released = device.bytes();
 
     device.writable.store(false, Ordering::SeqCst);
     let cold = Filesystem::mount_lazy(device.clone()).unwrap();
     assert!(cold.sb.is_clean());
-    assert_eq!(
-        cold.sb.feature_incompat & features::Incompat::RECOVER.bits(),
-        0
-    );
+    assert_eq!(cold.sb.feature_incompat & recover, 0);
+    if let Some((bytes, sequence)) = before_flush {
+        assert!(released[..1024] == bytes[..1024] && released[2048..] == bytes[2048..]);
+        let journal = read_checked_recovery_superblock(&cold).unwrap().unwrap();
+        assert_eq!((journal.sequence, journal.start), (sequence, 0));
+        println!("Strict callback flush and release: inode {} generation {generation}, journal sequence {sequence}, cursor 0, explicit flush made zero writes and one flush, clean finish changed only the superblock", child.ino);
+    }
     let parent = cold.lookup_path_bytes(b"/fold_small").unwrap();
     let alias = cold.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
     assert_eq!(
@@ -1019,20 +1065,25 @@ fn strict_copy_callback_write(update_mtime: bool) {
             (before.atime, before.atime_nsec, before.block)
         );
         let atime_ns = i128::from(before.atime) * 1_000_000_000 + i128::from(before.atime_nsec);
+        let name = if matches!(step, CallbackCopyStep::FlushAndRelease) {
+            "driver-callback-flushed"
+        } else {
+            println!("Strict callback mtime: inode {} generation {generation}, mtime {seconds}.{nanos:09}, atime and payload preserved, stale and wildcard refused with zero writes and flushes", child.ino);
+            "driver-callback-timestamp"
+        };
         std::fs::write(
-            output.join("driver-callback-timestamp-before.json"),
+            output.join(format!("{name}-before.json")),
             format!("{{\"atime_ns\":{atime_ns}}}\n"),
         )
         .unwrap();
-        println!("Strict callback mtime: inode {} generation {generation}, mtime {seconds}.{nanos:09}, atime and payload preserved, stale and wildcard refused with zero writes and flushes", child.ino);
-        "driver-callback-timestamp.img"
+        name
     } else {
         println!("Strict callback write: inode {} generation {generation}, 5123 bytes, two data blocks, stale and wildcard refused with zero writes and flushes", child.ino);
-        "driver-callback-written.img"
+        "driver-callback-written"
     };
-    let path = output.join(name);
+    let path = output.join(format!("{name}.img"));
     let mut image = std::fs::File::create_new(path).unwrap();
-    image.write_all(&device.bytes()).unwrap();
+    image.write_all(&released).unwrap();
     image.sync_all().unwrap();
 }
 

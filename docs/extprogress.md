@@ -12,16 +12,16 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · qualify explicit flush and clean release after the private callback copy.**
-Recover the exact-source [callback timestamp result](#the-private-callback-sets-the-bound-files-modification-time)
+**Next `do next` · qualify a failed explicit flush after the private callback copy.**
+Recover the exact-source [callback flush and release result](#the-private-callback-copy-flushes-and-releases-cleanly)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
 Resolve any failed or missing evidence as the batch. After it passes,
-run the private callback create, sparse resize, payload write and
-modification-time update, then issue a separate flush before finish.
-Verify that flush leaves the recovery marker set and does not write or
-advance the journal. After finish, verify clean alias-first Linux readback,
-including all 5,123 bytes and the timestamp. Keep public casefold write
-refusal. Stop after this one completed copy and release.
+inject one explicit flush failure after the private callback create,
+sparse resize, payload write and modification-time update. Verify error
+propagation, finish refusal with zero cleanup writes or flushes, and a
+retained recovery marker. Recover a copy of that image in Linux and verify
+the alias, all 5,123 committed bytes, and the timestamp. Keep public
+casefold write refusal. Stop after this one failure and recovery case.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -48,7 +48,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. Private callback lifecycle, create, resize and write passed in the Linux VM. The private timestamp callback commits the precise modification time for the bound file. Exact-source comparison is pending at push. Writable casefold and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. Private callback lifecycle, create, resize, write and timestamp update passed in the Linux VM. Explicit flush and clean release of the complete copy are covered by the focused test. Exact-source comparison is pending at push. Writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -176,6 +176,22 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The private callback copy flushes and releases cleanly
+
+One private callback session creates the file, grows it sparsely, writes
+all 5,123 bytes and sets its precise modification time. The test then
+calls flush separately. It observes one flush, zero writes, identical
+device bytes, an unchanged journal sequence with a zero cursor, and a
+retained recovery marker. Finish changes only the filesystem superblock
+and leaves a clean image with the same journal sequence.
+
+The same-run Linux guest opens the case variant first and compares the
+released file with the Linux reference, including all payload bytes,
+original spelling, allocation, modification time and preserved access
+time. It runs all five filesystem checker passes. Exact-source Linux VM
+verification is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-callback-flush/`.
+
 ### The private callback sets the bound file's modification time
 
 The callback uses the existing inode timestamp planner with access time
@@ -190,8 +206,9 @@ or flushes. The timestamp advances the journal once and preserves access
 time, data mapping and allocation counts. Cold Linux opens the alias
 first, compares the preserved payload and precise timestamp against the
 same-run reference, and runs all five filesystem checker passes.
-Exact-source Linux VM verification is pending at push. Local evidence is
+Exact-source Linux VM and Stage 0 passed for `831e101`. Local evidence is
 under `casefold-evidence/checked-recovery-admission/strict-callback-mtime/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50642434906) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50642434906/artifacts/17373300663)
 
 ### The private callback writes the bound file
 

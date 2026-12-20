@@ -566,6 +566,7 @@ enum CopyRelease {
     Flush,
     CallbackGuards,
     CallbackMtime,
+    CallbackFlush,
 }
 
 #[cfg(unix)]
@@ -587,6 +588,11 @@ fn compare_copy_release(dir: &Path, step: CopyRelease) {
             "driver-callback-timestamp",
             "callback-mtime",
             "Linux verifies modification time, preserved access time and all 5123 bytes after the private callback update",
+        ),
+        CopyRelease::CallbackFlush => (
+            "driver-callback-flushed",
+            "callback-flush",
+            "Linux verifies all 5123 bytes and timestamps after explicit private callback flush and finish",
         ),
     };
     let input = fs::read(dir.join("fixture.img")).unwrap();
@@ -691,6 +697,7 @@ fn main() {
         Some("--copy-release") => return compare_copy_release(&dir, CopyRelease::Flush),
         Some("--copy-callbacks") => return compare_copy_release(&dir, CopyRelease::CallbackGuards),
         Some("--callback-mtime") => return compare_copy_release(&dir, CopyRelease::CallbackMtime),
+        Some("--callback-flush") => return compare_copy_release(&dir, CopyRelease::CallbackFlush),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),
         Some("--journaled") => ("journaled", "cold"),
