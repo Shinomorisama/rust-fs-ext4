@@ -888,6 +888,15 @@ fn strict_copy_callback_session_grows_the_bound_file() {
 
 #[test]
 fn strict_copy_callback_session_writes_the_bound_file() {
+    strict_copy_callback_write(false);
+}
+
+#[test]
+fn strict_copy_callback_session_sets_the_bound_file_mtime() {
+    strict_copy_callback_write(true);
+}
+
+fn strict_copy_callback_write(update_mtime: bool) {
     use crate::jbd2::read_checked_recovery_superblock;
     use std::io::Write;
 
@@ -935,6 +944,50 @@ fn strict_copy_callback_session_writes_the_bound_file() {
         (after_sb.free_blocks_count, after_sb.free_inodes_count),
         (before_sb.free_blocks_count - 2, before_sb.free_inodes_count)
     );
+    let before_mtime = if update_mtime {
+        let (seconds, nanos) = STRICT_COPY_MTIME;
+        let inode = mounted.fs.stat_ino(child).unwrap();
+        assert_ne!((inode.mtime, inode.mtime_nsec), STRICT_COPY_MTIME);
+        let counts = device.counts();
+        for invalid in [
+            InodeRef::new(child.ino, generation.wrapping_add(1)),
+            InodeRef::any(child.ino),
+        ] {
+            assert!(matches!(
+                file.set_mtime(invalid, seconds, nanos),
+                Err(Error::Stale)
+            ));
+        }
+        assert!(matches!(
+            file.set_mtime(child, seconds, UTIME_OMIT),
+            Err(Error::InvalidArgument(
+                "strict copy requires a precise modification time"
+            ))
+        ));
+        assert!(matches!(
+            mounted.fs.apply_utimens_ino(child, 0, UTIME_OMIT, seconds, nanos),
+            Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
+        ));
+        assert_eq!(device.counts()[1..3], counts[1..3]);
+
+        file.set_mtime(child, seconds, nanos).unwrap();
+        assert_eq!(device.counts()[1..3], [counts[1] + 7, counts[2] + 4]);
+        let journal = read_checked_recovery_superblock(&mounted.fs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (journal.sequence, journal.start),
+            (committed.sequence.wrapping_add(1), 0)
+        );
+        let sb = Superblock::read(device.as_ref()).unwrap();
+        assert_eq!(
+            (sb.free_blocks_count, sb.free_inodes_count),
+            (after_sb.free_blocks_count, after_sb.free_inodes_count)
+        );
+        Some(inode)
+    } else {
+        None
+    };
     mounted.finish().unwrap();
     assert_eq!(Arc::strong_count(&device), 1);
 
@@ -957,11 +1010,30 @@ fn strict_copy_callback_session_writes_the_bound_file() {
     assert_eq!(cold.read_ino(child, 0, &mut actual).unwrap(), payload.len());
     assert_eq!(actual, payload);
 
-    let path = std::path::Path::new(&output).join("driver-callback-written.img");
+    let output = std::path::Path::new(&output);
+    let name = if let Some(before) = before_mtime {
+        let (seconds, nanos) = STRICT_COPY_MTIME;
+        assert_eq!((attr.mtime, attr.mtime_nsec), STRICT_COPY_MTIME);
+        assert_eq!(
+            (attr.atime, attr.atime_nsec, attr.block),
+            (before.atime, before.atime_nsec, before.block)
+        );
+        let atime_ns = i128::from(before.atime) * 1_000_000_000 + i128::from(before.atime_nsec);
+        std::fs::write(
+            output.join("driver-callback-timestamp-before.json"),
+            format!("{{\"atime_ns\":{atime_ns}}}\n"),
+        )
+        .unwrap();
+        println!("Strict callback mtime: inode {} generation {generation}, mtime {seconds}.{nanos:09}, atime and payload preserved, stale and wildcard refused with zero writes and flushes", child.ino);
+        "driver-callback-timestamp.img"
+    } else {
+        println!("Strict callback write: inode {} generation {generation}, 5123 bytes, two data blocks, stale and wildcard refused with zero writes and flushes", child.ino);
+        "driver-callback-written.img"
+    };
+    let path = output.join(name);
     let mut image = std::fs::File::create_new(path).unwrap();
     image.write_all(&device.bytes()).unwrap();
     image.sync_all().unwrap();
-    println!("Strict callback write: inode {} generation {generation}, 5123 bytes, two data blocks, stale and wildcard refused with zero writes and flushes", child.ino);
 }
 
 enum StrictCopyStep {

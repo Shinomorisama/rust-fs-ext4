@@ -133,6 +133,52 @@ struct StrictCopyFile<'a> {
 
 #[allow(dead_code)]
 impl StrictCopyFile<'_> {
+    fn set_mtime(&self, target: InodeRef, seconds: i64, nanos: u32) -> Result<()> {
+        let mut context = self.fs.chmod_operation()?;
+        if target != self.identity {
+            return Err(Error::Stale);
+        }
+        if nanos >= 1_000_000_000 {
+            return Err(Error::InvalidArgument(
+                "strict copy requires a precise modification time",
+            ));
+        }
+        let (inode, before) = self.fs.live_inode(target)?;
+        if !inode.is_file() {
+            return Err(Error::InvalidArgument(
+                "strict copy timestamp requires a regular file",
+            ));
+        }
+        let updated = self
+            .fs
+            .plan_utimens(target, [(0, UTIME_OMIT), (seconds, nanos)])?
+            .ok_or(Error::Corrupt("strict copy modification time was omitted"))?;
+        let staged = Inode::parse(&updated)?;
+        // Changes are confined to ctime, mtime and the split inode checksum.
+        if (staged.mtime, staged.mtime_nsec) != (seconds, nanos)
+            || before.len() != updated.len()
+            || before
+                .iter()
+                .zip(&updated)
+                .enumerate()
+                .any(|(offset, (old, new))| {
+                    old != new && !matches!(offset, 0x0c..=0x13 | 0x7c..=0x7d | 0x82..=0x8b)
+                })
+        {
+            return Err(Error::Corrupt("strict copy staged modification time"));
+        }
+
+        self.fs
+            .commit_metadata_in(&mut context, target.ino, &updated)?;
+        context.verify_committed(|| {
+            let (_, raw) = self.fs.live_inode(target)?;
+            if raw != updated {
+                return Err(Error::Corrupt("strict copy modification time readback"));
+            }
+            Ok(())
+        })
+    }
+
     fn resize_empty(&self, target: InodeRef, size: u64) -> Result<()> {
         let mut context = self.fs.chmod_operation()?;
         if target != self.identity {
