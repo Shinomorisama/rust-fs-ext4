@@ -302,7 +302,12 @@ fn strict_casefold_create_grow_write_checked() {
 
 #[test]
 fn strict_casefold_failed_checked_write_keeps_pre_write_ownership() {
-    strict_copy_checked_mount_step(StrictCopyStep::FailedWrite);
+    strict_copy_checked_mount_step(StrictCopyStep::FailedWrite(ContentCut::BeforePublication));
+}
+
+#[test]
+fn strict_casefold_failed_checkpoint_preserves_published_write() {
+    strict_copy_checked_mount_step(StrictCopyStep::FailedWrite(ContentCut::AfterPublication));
 }
 
 #[test]
@@ -613,7 +618,7 @@ enum StrictCopyStep {
     Create,
     Resize,
     Write,
-    FailedWrite,
+    FailedWrite(ContentCut),
     ModificationTime,
     FlushAndRelease { fail_flush: bool },
     CallbackGuards,
@@ -633,7 +638,12 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         StrictCopyStep::Create => (1, "driver-checked-create"),
         StrictCopyStep::Resize => (2, "driver-create-grown"),
         StrictCopyStep::Write => (3, "driver-copy-content"),
-        StrictCopyStep::FailedWrite => (2, "driver-failed-checked-write"),
+        StrictCopyStep::FailedWrite(ContentCut::BeforePublication) => {
+            (2, "driver-failed-checked-write")
+        }
+        StrictCopyStep::FailedWrite(ContentCut::AfterPublication) => {
+            (2, "driver-failed-checked-checkpoint")
+        }
         StrictCopyStep::ModificationTime => (4, "driver-copy-timestamp"),
         StrictCopyStep::FlushAndRelease { fail_flush: false } => (4, "driver-copy-flushed"),
         StrictCopyStep::FlushAndRelease { fail_flush: true } => (4, "driver-copy-flush-failed"),
@@ -646,9 +656,12 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
             | StrictCopyStep::FlushAndRelease { .. }
             | StrictCopyStep::CallbackGuards
     );
-    let fail_write = matches!(step, StrictCopyStep::FailedWrite);
-    let write_content = matches!(step, StrictCopyStep::Write) || fail_write || update_mtime;
-    let check_committed = matches!(step, StrictCopyStep::Write) || fail_write;
+    let failure = match step {
+        StrictCopyStep::FailedWrite(cut) => Some(cut),
+        _ => None,
+    };
+    let write_content = matches!(step, StrictCopyStep::Write) || failure.is_some() || update_mtime;
+    let check_committed = matches!(step, StrictCopyStep::Write) || failure.is_some();
     let (expected, sectors) = match step {
         StrictCopyStep::Create => (Vec::new(), 0),
         StrictCopyStep::Resize => (vec![0; GROWN_SIZE as usize], 0),
@@ -866,18 +879,25 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
         context.operation.check(view_stamp).unwrap();
         assert_eq!(dev.counts()[1..3], before[1..3]);
         fs.check_chmod_context(&context).unwrap();
-        let interrupted = fail_write.then(|| {
+        let interrupted = failure.map(|cut| {
             let epoch = context.operation.status().epoch;
             let image = dev.bytes();
             // One descriptor and one commit record surround the staged blocks.
             // This device writes the bytes and then fails the callback.
             let log_writes = buf.dirty.len() + 2;
-            dev.fail_write
-                .store(before[1] + log_writes, Ordering::SeqCst);
-            (epoch, image, log_writes)
+            let (writes, flushes, checkpoint) = match cut {
+                ContentCut::BeforePublication => (log_writes, 0, None),
+                ContentCut::AfterPublication => {
+                    // The recovery marker and journal cursor precede the first home write.
+                    let (&first, _) = buf.dirty.first_key_value().unwrap();
+                    (log_writes + 3, 2, Some(first))
+                }
+            };
+            dev.fail_write.store(before[1] + writes, Ordering::SeqCst);
+            (epoch, image, log_writes, writes, flushes, checkpoint)
         });
         let commit = fs.commit_guarded_buffer(&mut context, buf);
-        if let Some((epoch, pre_write, log_writes)) = interrupted {
+        if let Some((epoch, pre_write, log_writes, writes, flushes, checkpoint)) = interrupted {
             assert!(
                 matches!(commit, Err(Error::Io(error)) if error.to_string() == "injected write failure")
             );
@@ -888,7 +908,10 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
                 context.operation.check(view_stamp),
                 Err(Error::Corrupt("operation control faulted"))
             ));
-            assert_eq!(dev.counts()[1..3], [before[1] + log_writes, before[2]]);
+            assert_eq!(
+                dev.counts()[1..3],
+                [before[1] + writes, before[2] + flushes]
+            );
             assert_eq!(current.inodes[index].sectors, 0);
             assert_eq!(current.claims.len(), unchanged_claims);
             drop(context);
@@ -910,13 +933,18 @@ fn strict_copy_checked_mount_step(step: StrictCopyStep) {
                 &pre_write,
                 journal_before.sequence.wrapping_add(transactions),
                 log_writes,
+                checkpoint,
             );
             assert_eq!(std::fs::read(fixture).unwrap(), original);
             let output = std::path::Path::new(&output).join(format!("{output_name}.img"));
             let mut image = std::fs::File::create_new(output).unwrap();
             image.write_all(&failed).unwrap();
             image.sync_all().unwrap();
-            println!("Strict ownership failed write: old stamp invalidated, prediction unpublished, cursor 0, recovery marker retained, zero finish writes or flushes");
+            if let Some(block) = checkpoint {
+                println!("Strict ownership failed checkpoint: old stamp invalidated, prediction unpublished, cursor 1, first target block {block}, recovery marker retained, zero finish writes or flushes");
+            } else {
+                println!("Strict ownership failed write: old stamp invalidated, prediction unpublished, cursor 0, recovery marker retained, zero finish writes or flushes");
+            }
             return;
         }
         commit.unwrap();
@@ -1108,6 +1136,7 @@ fn strict_copy_verify_failed_write(
     pre_write: &[u8],
     sequence: u32,
     log_writes: usize,
+    checkpoint: Option<u64>,
 ) -> Vec<u8> {
     use crate::jbd2::{journal_block_to_physical, read_checked_recovery_superblock};
 
@@ -1121,13 +1150,16 @@ fn strict_copy_verify_failed_write(
     let journal = read_checked_recovery_superblock(&reopened)
         .unwrap()
         .unwrap();
-    assert_eq!((journal.sequence, journal.start), (sequence, 0));
+    assert_eq!(
+        (journal.sequence, journal.start),
+        (sequence, u32::from(checkpoint.is_some()))
+    );
 
     // The failed write may leave bytes in the journal. Compare all other blocks.
     let (inode, _) = reopened
         .read_inode_verified(reopened.sb.journal_inode)
         .unwrap();
-    let journal_blocks: Vec<_> = (1..=log_writes)
+    let journal_blocks: Vec<_> = (usize::from(checkpoint.is_none())..=log_writes)
         .map(|block| {
             journal_block_to_physical(&reopened, &inode, block as u64)
                 .unwrap()
@@ -1136,6 +1168,24 @@ fn strict_copy_verify_failed_write(
         .collect();
     let failed = dev.bytes();
     let block_size = reopened.sb.block_size() as usize;
+    if let Some(block) = checkpoint {
+        let replay = crate::journal::walk(&reopened, &journal).unwrap();
+        assert_eq!(replay.last_commit, sequence);
+        assert_eq!(replay.writes.len(), log_writes - 2);
+        assert!(replay.revokes.is_empty());
+        let first = &replay.writes[0];
+        assert_eq!(first.fs_block, block);
+        let physical = journal_block_to_physical(&reopened, &inode, first.journal_block)
+            .unwrap()
+            .unwrap();
+        let mut logged = reopened.read_block(physical).unwrap();
+        if first.flags & crate::journal::TAG_ESCAPED != 0 {
+            logged[..4].copy_from_slice(&crate::jbd2::JBD2_MAGIC_NUMBER.to_be_bytes());
+        }
+        let start = block as usize * block_size;
+        assert_eq!(failed[start..start + block_size], logged);
+        assert_ne!(pre_write[start..start + block_size], logged);
+    }
     let mut changes = 0;
     for (block, (before, after)) in pre_write
         .chunks_exact(block_size)
@@ -1144,8 +1194,8 @@ fn strict_copy_verify_failed_write(
     {
         if before != after {
             assert!(
-                journal_blocks.contains(&(block as u64)),
-                "changed block outside unpublished log: {block}"
+                journal_blocks.contains(&(block as u64)) || checkpoint == Some(block as u64),
+                "changed block outside expected failure boundary: {block}"
             );
             changes += 1;
         }
@@ -1584,6 +1634,7 @@ fn checkpoint_strict_content(
     );
 }
 
+#[derive(Clone, Copy)]
 enum ContentCut {
     BeforePublication,
     AfterPublication,

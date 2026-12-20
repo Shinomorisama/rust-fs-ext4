@@ -315,6 +315,7 @@ enum ContentRecovery {
     Unpublished,
     Published,
     FailedCheckedWrite,
+    FailedCheckedCheckpoint,
 }
 
 #[cfg(unix)]
@@ -337,6 +338,12 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
             "grown",
             "linux-create-grown",
             "Linux preserves the sparse file after a failed checked write before publication",
+        ),
+        ContentRecovery::FailedCheckedCheckpoint => (
+            "failed-checked-checkpoint",
+            "full-content",
+            "linux-copy-content",
+            "Linux recovers the full payload after the first checked checkpoint write fails",
         ),
     };
     let interrupted = dir.join(format!("driver-{boundary}.img"));
@@ -371,7 +378,9 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
     let reference = Superblock::parse(reference_image[1024..2048].to_vec()).unwrap();
     // Linux clears RECOVER on this image and preserves the state left by the failed mount.
     let expected_state = match recovery {
-        ContentRecovery::FailedCheckedWrite => dirty.state,
+        ContentRecovery::FailedCheckedWrite | ContentRecovery::FailedCheckedCheckpoint => {
+            dirty.state
+        }
         _ => fs_ext4::superblock::EXT4_VALID_FS,
     };
     let (blocks, inodes, group_blocks, group_inodes) = check_reference_image_with_state(
@@ -623,6 +632,9 @@ fn main() {
         }
         Some("--recover-failed-checked-write") => {
             return recover_driver_content(&dir, ContentRecovery::FailedCheckedWrite)
+        }
+        Some("--recover-failed-checked-checkpoint") => {
+            return recover_driver_content(&dir, ContentRecovery::FailedCheckedCheckpoint)
         }
         Some("--sparse-grow") => return compare_copy_step(&dir, CopyComparison::SparseGrow),
         Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),

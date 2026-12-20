@@ -125,6 +125,12 @@ jobs:
             grep -Fq "Strict ownership failed write:" tmp/strict-casefold-copy/failed-checked-write-plan.log
             target/debug/examples/casefold_copy_reference --recover-failed-checked-write
             FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
+              cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_failed_checkpoint_preserves_published_write -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/failed-checked-checkpoint-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/failed-checked-checkpoint-plan.log
+            grep -Fq "Strict ownership failed checkpoint:" tmp/strict-casefold-copy/failed-checked-checkpoint-plan.log
+            target/debug/examples/casefold_copy_reference --recover-failed-checked-checkpoint
+            FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_create_grow_write_mtime_checked -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/copy-timestamp-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/copy-timestamp-plan.log
@@ -172,6 +178,7 @@ jobs:
             sha256sum -c create-grow.sha256
             sha256sum -c copy-content.sha256
             sha256sum -c failed-checked-write-content.sha256
+            sha256sum -c failed-checked-checkpoint-content.sha256
             sha256sum -c copy-timestamp.sha256
             sha256sum -c copy-release.sha256
             sha256sum -c copy-callbacks.sha256
@@ -198,6 +205,7 @@ jobs:
             grep -Fxq 'Linux and the checked driver agree on create followed by sparse resize in one session' session.log
             grep -Fxq 'Linux and the checked driver agree on the 5123-byte payload after create and resize in one session' session.log
             grep -Fxq 'Linux preserves the sparse file after a failed checked write before publication' session.log
+            grep -Fxq 'Linux recovers the full payload after the first checked checkpoint write fails' session.log
             grep -Fxq 'Linux and the checked driver agree on the payload and modification time after one copy session' session.log
             grep -Fxq 'Linux verifies the copied file after explicit checked flush and release' session.log
             grep -Fxq 'Linux verifies the copied file after separate guarded callbacks' session.log

@@ -12,15 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify ownership handling after a published write fails to checkpoint.**
-Recover the exact-source [unpublished write failure result](#a-private-write-fails-before-journal-publication)
+**Next `do next` · trace the first writable casefold copy through the Rust and C boundaries.**
+Recover the exact-source [published checkpoint failure result](#a-private-write-fails-during-checkpoint-after-publication)
 from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing unpublished evidence as the batch. After it
-passes, fail the first checkpoint write after the journal cursor has
-been written and flushed. Require the diagnostic view to stop advancing
-and finish to preserve recovery. Recover a disposable copy with Linux and
-check the published payload, inode, allocation and filesystem checker
-result. Keep public casefold write refusal. Stop after this failure case.
+Resolve any failed or missing checkpoint evidence as the batch. After it
+passes, map the mount, create, resize, write, timestamp, flush and finish
+calls used by the Windows copy trace to their Rust and C entry points.
+Record the existing gates, which paths own the device and the operation
+guard, and the first missing requirement for a private adapter probe.
+Keep public casefold write refusal. Stop after that boundary review.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -46,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | **Active.** Carried ownership matched the staged and committed scans in the Linux VM. Local fault injection before journal publication preserved the earlier ownership and kept recovery set. Exact-source Linux recovery evidence is pending at push. Admission remains open. |
+| 6 | Recover interruptions and admit writes safely | **Active.** Linux recovered the sparse pre-write state before publication. The published checkpoint failure kept recovery set locally. Exact-source Linux replay evidence is pending at push. Admission remains open. |
 | 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
 
 ## Route to a working card
@@ -175,6 +175,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### A private write fails during checkpoint after publication
+
+The test faults the first write to a final filesystem location after the
+journal cursor and transaction have been flushed. The test device copies
+the first checkpoint block before returning the error. The resulting
+image has an active cursor, a complete transaction and exactly one changed
+block outside the journal. The guarded mount faults, refuses the earlier
+ownership stamp and leaves the predicted ownership unpublished. Finish
+refuses with zero additional writes or flushes and leaves recovery set.
+
+The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
+recovers a copy with Linux. It compares the mounted and cold reports with
+the Linux-created full copy, including all 5,123 payload bytes, alias
+identity, two data blocks and the filesystem checker verdict. Exact-source
+verification is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/strict-failed-checkpoint-ownership/`.
+
 ### A private write fails before journal publication
 
 The private mount commits create and sparse resize and verifies the carried
@@ -193,10 +210,11 @@ the Linux-created reference. The first run recovered the expected bytes
 and cleared RECOVER, with all five checker passes clean. Linux preserved
 the already-unset clean state bit. The comparison now checks that state
 explicitly and validates the superblock checksum and cleared RECOVER.
-Exact-source verification of the corrected comparison is pending at push.
+The corrected exact-source comparison and full CI passed for `bb2e834`.
 Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-failed-write-ownership/`.
 [Initial VM run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50470050823) · [Retained evidence](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50470050823/artifacts/17303010991)
+[Corrected VM run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50470589780) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50470589780/artifacts/17302917970) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50470589830)
 
 ### One ownership view through private create, resize and write
 
