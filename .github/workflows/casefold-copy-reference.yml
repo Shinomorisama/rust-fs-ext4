@@ -11,7 +11,9 @@ on:
       - tests/support/casefold_fixture_format.rs
       - tests/support/casefold_content_guest.py
       - tests/support/strict_casefold_content_plan.rs
+      - src/capi.rs
       - src/fs.rs
+      - src/fs/guarded_chmod.rs
       - src/jbd2.rs
       - src/journal_writer.rs
       - test-disks/casefold-oracle-profile.json
@@ -101,6 +103,11 @@ jobs:
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_copy_checked_mount_releases_the_clean_fixture -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/private-mount-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/private-mount-plan.log
+            FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
+              cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_copy_callback_session_checks_mount_and_release -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/callback-session-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/callback-session-plan.log
+            grep -Fq "Strict callback session:" tmp/strict-casefold-copy/callback-session-plan.log
             FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_copy_checked_mount_creates_one_empty_file -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/checked-create-plan.log

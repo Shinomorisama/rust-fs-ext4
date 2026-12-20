@@ -788,18 +788,46 @@ unsafe fn mount_rw_with_callbacks_inner(
         return std::ptr::null_mut();
     }
     let cfg = &*cfg;
+    let dev = match writable_callback_device(cfg, matches!(mode, CallbackMount::Checked)) {
+        Ok(dev) => dev,
+        Err(msg) => {
+            set_err_msg(&msg, EINVAL);
+            return std::ptr::null_mut();
+        }
+    };
+    let (mounted, what) = match mode {
+        CallbackMount::Eager => (Filesystem::mount(dev), "mount_rw (callback)"),
+        CallbackMount::Lazy => (Filesystem::mount_lazy(dev), "mount_rw_lazy (callback)"),
+        CallbackMount::Checked => (
+            Filesystem::mount_recovering(dev),
+            "mount_recovering (callback)",
+        ),
+    };
+    match mounted {
+        Ok(fs) => Box::into_raw(Box::new(fs_ext4_fs_t { fs })),
+        Err(e) => {
+            set_err_from(&e, what);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Construct the writable device shared by checked and ordinary callback mounts.
+///
+/// The caller keeps the callback context valid and synchronized through device drop.
+pub(crate) unsafe fn writable_callback_device(
+    cfg: &fs_ext4_blockdev_cfg_t,
+    require_flush: bool,
+) -> std::result::Result<Arc<dyn BlockDevice>, String> {
     let Some(read_fn) = cfg.read else {
-        set_err_msg("cfg.read is null", EINVAL);
-        return std::ptr::null_mut();
+        return Err("cfg.read is null".to_owned());
     };
     let Some(write_fn) = cfg.write else {
-        set_err_msg("cfg.write is null (required for RW callback mount)", EINVAL);
-        return std::ptr::null_mut();
+        return Err("cfg.write is null (required for RW callback mount)".to_owned());
     };
     let flush_fn = cfg.flush;
-    if matches!(mode, CallbackMount::Checked) && flush_fn.is_none() {
-        set_err_msg("cfg.flush is null (required for checked recovery)", EINVAL);
-        return std::ptr::null_mut();
+    if require_flush && flush_fn.is_none() {
+        return Err("cfg.flush is null (required for checked recovery)".to_owned());
     }
 
     // Store the context address so the closures are Send + Sync. The caller
@@ -862,28 +890,7 @@ unsafe fn mount_rw_with_callbacks_inner(
         flush: flush_closure,
     };
 
-    let dev = match callback_mount_device(dev, cfg) {
-        Ok(dev) => dev,
-        Err(msg) => {
-            set_err_msg(&msg, EINVAL);
-            return std::ptr::null_mut();
-        }
-    };
-    let (mounted, what) = match mode {
-        CallbackMount::Eager => (Filesystem::mount(dev), "mount_rw (callback)"),
-        CallbackMount::Lazy => (Filesystem::mount_lazy(dev), "mount_rw_lazy (callback)"),
-        CallbackMount::Checked => (
-            Filesystem::mount_recovering(dev),
-            "mount_recovering (callback)",
-        ),
-    };
-    match mounted {
-        Ok(fs) => Box::into_raw(Box::new(fs_ext4_fs_t { fs })),
-        Err(e) => {
-            set_err_from(&e, what);
-            std::ptr::null_mut()
-        }
-    }
+    callback_mount_device(dev, cfg)
 }
 
 /// Mount RW via callbacks WITHOUT performing journal replay automatically.

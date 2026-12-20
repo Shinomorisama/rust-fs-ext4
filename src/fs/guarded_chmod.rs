@@ -45,6 +45,51 @@ impl Drop for MountOperation<'_> {
     }
 }
 
+/// A callback-backed strict casefold session with a restricted lifecycle.
+#[allow(dead_code)] // Exercised by the private copy comparison.
+struct StrictCallbackSession<T> {
+    // Drop the filesystem before the callback context it borrows.
+    fs: Filesystem,
+    _context: Box<T>,
+}
+
+#[allow(dead_code)]
+impl<T: Send + Sync> StrictCallbackSession<T> {
+    /// The callbacks must accept a pointer to `T`. The context must own
+    /// exclusive backing-device access and flush must report durability.
+    unsafe fn mount(
+        mut context: Box<T>,
+        mut cfg: crate::capi::fs_ext4_blockdev_cfg_t,
+        parent: &[u8],
+    ) -> Result<Self> {
+        cfg.context = std::ptr::from_mut(context.as_mut()).cast();
+        let dev = unsafe { crate::capi::writable_callback_device(&cfg, true) }
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+        let fs = Filesystem::mount_strict_copy_checked(dev, parent)?;
+        Ok(Self {
+            fs,
+            _context: context,
+        })
+    }
+
+    fn flush(&self) -> Result<()> {
+        let mut context = self.fs.chmod_operation()?;
+        context.effect(|| self.fs.flush())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.flush()?;
+        self.fs.finish_after_flush()
+    }
+}
+
+impl<T> Drop for StrictCallbackSession<T> {
+    fn drop(&mut self) {
+        // Only explicit finish can release this session cleanly.
+        self.fs.operation_failed.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Filesystem {
     pub(super) fn guarded_link_bytes(&self, src: &[u8], dst: &[u8]) -> Result<()> {
         let mut context = self.chmod_operation()?;

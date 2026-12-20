@@ -12,15 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify a restricted private session through the callback device bridge.**
-Start with the [Windows copy boundary review](#the-windows-copy-boundary-for-a-private-casefold-probe).
-Use the existing read, write and flush callback device to open the strict
-fixture through the private checked constructor. Keep the resulting Rust
-session restricted to the checked lifecycle. Verify clean finish, an
-injected flush failure and zero writes on refused input. Require callback
-context ownership through finish and no cleanup writes after the fault.
-Keep the generic handle and public casefold write policy unchanged. Stop
-after this callback-backed mount and release result.
+**Next `do next` · qualify one generation-bound create through the private callback session.**
+Recover the exact-source [callback lifecycle result](#the-private-session-owns-callbacks-through-release)
+from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
+Resolve any failed or missing evidence as the batch. After it passes, add
+one restricted in-place regular-file create on the admitted small casefold
+parent. Hold the operation guard from validation through commit and
+attribute readback. Return the inode and generation together. Verify
+duplicate refusal, preserved spelling and cold Linux readback after clean
+finish. Keep public casefold write refusal. Stop after this one create.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The boundary review identified the restricted callback-backed session as the first gap. Writable casefold and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The private callback-backed lifecycle passed locally. Exact-source comparison is pending at push. Writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -175,6 +175,25 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The private session owns callbacks through release
+
+The restricted Rust session uses the same writable callback bridge as
+the public checked mount. It owns the boxed context from mount through
+filesystem drop and requires read, write and flush callbacks. The private
+constructor still checks the strict profile before writing either marker.
+A successful flush retains RECOVER and explicit finish restores the
+original image byte for byte.
+
+The diagnostic injects a flush error both during an explicit flush and
+during finish's initial flush. Both paths retain recovery and cause zero
+cleanup writes or flushes. The refused recovery-marked fixture has zero
+writes or flushes, and a missing flush callback performs no I/O. The test
+checks that the context is retained while mounted and released on every
+outcome. The private type exposes mount, flush and finish within Rust.
+The existing C handle and volume-wide write refusal retain their behavior.
+Exact-source Linux VM verification is pending at push. Local evidence is
+under `casefold-evidence/checked-recovery-admission/strict-callback-session/`.
+
 ### The Windows copy boundary for a private casefold probe
 
 The review traces the archived ordinary `CopyFileW` run on library
@@ -191,12 +210,12 @@ at `77d5fad`.
 | Windows operation | C entry and Rust route | Ownership and existing gate |
 |---|---|---|
 | Open the checked image | `Mount::open_checked` → [`fs_ext4_mount_recovering_with_callbacks`](../src/capi.rs#L759) → `CallbackMount::Checked` → [`Filesystem::mount_recovering`](../src/fs.rs#L745) | The adapter opens a nonempty regular image with Windows sharing disabled, serializes file I/O with a mutex and owns the callback context. Rust borrows the context through the read, write and flush callbacks. Writable mount refuses CASEFOLD before replay or marker writes. |
-| Create the destination | `create` → [`fs_ext4_create`](../src/capi.rs#L1771) → `apply_create_bytes` → `guarded_create_bytes`. The trace then calls path stat to get the generation. | The operation guard covers resolve, staging and commit inside create. The stat is a separate call. [`fs_ext4_create_at`](../src/capi.rs#L2896) shows how to return the created attributes under the same guard with a resolved parent. Both routes on a generic handle still apply the volume write refusal. |
-| Resize to 5,123 bytes | `set_file_size` with allocation false → [`fs_ext4_truncate_ino`](../src/capi.rs#L2823) → `apply_truncate_ino` → [`guarded_truncate_from`](../src/fs/guarded_chmod.rs#L982) | The guard covers the volume check, live inode and generation check, and sparse grow commit. |
-| Write 5,123 bytes at offset zero | `write` → [`fs_ext4_pwrite_ino`](../src/capi.rs#L2802) → `apply_pwrite_ino` → [`pwrite_ino_in`](../src/fs/guarded_chmod.rs#L919) | The guarded Rust call checks the volume and live handle, stages the payload and commits. The trace performs separate inode stat for size and uses positional I/O. Append and constrained writes need their own qualification. |
-| Set modification time | `set_basic_info` → [`fs_ext4_utimens_ino`](../src/capi.rs#L2872) → `apply_utimens_ino` → [`utimens_ino_in`](../src/fs/guarded_chmod.rs#L1189) | The guard covers feature refusal, timestamp validation, live inode lookup and metadata commit. The traced access time is omitted. |
-| Flush | `flush` → [`fs_ext4_flush`](../src/capi.rs#L940) → [`Filesystem::flush`](../src/fs.rs#L914) → callback → `File::sync_all` | Rust checks mount and journal health and holds the journal lock. The adapter latches a flush error and refuses further checked writes. The private Linux test also runs flush under the mount operation guard, which faults the Rust handle on error. |
-| Release | `host.stop`, `host.unmount`, drop host, then `Arc::try_unwrap` → [`fs_ext4_finish`](../src/capi.rs#L1003) → [`Filesystem::finish`](../src/fs.rs#L876) | Finish consumes the handle on either outcome. The adapter retains the callback context and exclusive file until Rust returns. After an earlier flush failure the adapter reports failure and falls back to `fs_ext4_umount` on drop. The private probe needs the same fault retirement inside Rust so that dropping the mount also skips state restoration. |
+| Create the destination | `create` → [`fs_ext4_create`](../src/capi.rs#L1778) → `apply_create_bytes` → `guarded_create_bytes`. The trace then calls path stat to get the generation. | The operation guard covers resolve, staging and commit inside create. The stat is a separate call. [`fs_ext4_create_at`](../src/capi.rs#L2903) shows how to return the created attributes under the same guard with a resolved parent. Both routes on a generic handle still apply the volume write refusal. |
+| Resize to 5,123 bytes | `set_file_size` with allocation false → [`fs_ext4_truncate_ino`](../src/capi.rs#L2830) → `apply_truncate_ino` → [`guarded_truncate_from`](../src/fs/guarded_chmod.rs#L1027) | The guard covers the volume check, live inode and generation check, and sparse grow commit. |
+| Write 5,123 bytes at offset zero | `write` → [`fs_ext4_pwrite_ino`](../src/capi.rs#L2809) → `apply_pwrite_ino` → [`pwrite_ino_in`](../src/fs/guarded_chmod.rs#L964) | The guarded Rust call checks the volume and live handle, stages the payload and commits. The trace performs separate inode stat for size and uses positional I/O. Append and constrained writes need their own qualification. |
+| Set modification time | `set_basic_info` → [`fs_ext4_utimens_ino`](../src/capi.rs#L2879) → `apply_utimens_ino` → [`utimens_ino_in`](../src/fs/guarded_chmod.rs#L1234) | The guard covers feature refusal, timestamp validation, live inode lookup and metadata commit. The traced access time is omitted. |
+| Flush | `flush` → [`fs_ext4_flush`](../src/capi.rs#L947) → [`Filesystem::flush`](../src/fs.rs#L918) → callback → `File::sync_all` | Rust checks mount and journal health and holds the journal lock. The adapter latches a flush error and refuses further checked writes. The private Linux test also runs flush under the mount operation guard, which faults the Rust handle on error. |
+| Release | `host.stop`, `host.unmount`, drop host, then `Arc::try_unwrap` → [`fs_ext4_finish`](../src/capi.rs#L1010) → [`Filesystem::finish`](../src/fs.rs#L876) | Finish consumes the handle on either outcome. The adapter retains the callback context and exclusive file until Rust returns. After an earlier flush failure the adapter reports failure and falls back to `fs_ext4_umount` on drop. The private probe needs the same fault retirement inside Rust so that dropping the mount also skips state restoration. |
 
 The first missing boundary is a restricted callback-backed session for
 the validated strict fixture. The existing callback constructor enters the
@@ -207,7 +226,7 @@ linear parent before it writes markers. Its callers and the scoped
 create, resize and content commit sequence are currently in the
 [fixture diagnostic](../tests/support/strict_casefold_content_plan.rs).
 Returning a generic writable handle would still hit
-[`write_refusal`](../src/fs.rs#L1350) on the traced mutations. The first
+[`write_refusal`](../src/fs.rs#L1354) on the traced mutations. The first
 probe should carry the private lifecycle in a restricted session and
 prove mount and release through the existing callback device on a
 disposable image.

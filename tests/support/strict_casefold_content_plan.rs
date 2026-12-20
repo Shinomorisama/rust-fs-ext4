@@ -614,6 +614,110 @@ fn strict_copy_checked_mount_creates_one_empty_file() {
     strict_copy_checked_mount_step(StrictCopyStep::Create);
 }
 
+#[test]
+fn strict_copy_callback_session_checks_mount_and_release() {
+    use crate::capi::fs_ext4_blockdev_cfg_t;
+    use std::ffi::c_void;
+
+    unsafe extern "C" fn read(ctx: *mut c_void, out: *mut c_void, at: u64, len: u64) -> i32 {
+        let device = unsafe { &*ctx.cast::<Arc<Device>>() };
+        let out = unsafe { std::slice::from_raw_parts_mut(out.cast(), len as usize) };
+        i32::from(device.read_at(at, out).is_err())
+    }
+
+    unsafe extern "C" fn write(ctx: *mut c_void, bytes: *const c_void, at: u64, len: u64) -> i32 {
+        let device = unsafe { &*ctx.cast::<Arc<Device>>() };
+        let bytes = unsafe { std::slice::from_raw_parts(bytes.cast(), len as usize) };
+        i32::from(device.write_at(at, bytes).is_err())
+    }
+
+    unsafe extern "C" fn flush(ctx: *mut c_void) -> i32 {
+        let device = unsafe { &*ctx.cast::<Arc<Device>>() };
+        i32::from(device.flush().is_err())
+    }
+
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
+    let original = std::fs::read(fixture).unwrap();
+    let open = |device: &Arc<Device>, with_flush: bool| {
+        let cfg = fs_ext4_blockdev_cfg_t {
+            context: std::ptr::null_mut(),
+            size_bytes: device.size_bytes(),
+            block_size: 0,
+            read: Some(read),
+            write: Some(write),
+            flush: with_flush.then_some(flush),
+        };
+        unsafe { StrictCallbackSession::mount(Box::new(device.clone()), cfg, b"/fold_small") }
+    };
+    let recover = features::Incompat::RECOVER.bits();
+
+    let device = strict_content_device(&original, true);
+    let mounted = open(&device, true).unwrap();
+    assert_eq!(Arc::strong_count(&device), 2);
+    assert_eq!(device.counts()[1..3], [2, 2]);
+    assert_ne!(
+        Superblock::read(device.as_ref()).unwrap().feature_incompat & recover,
+        0
+    );
+    mounted.flush().unwrap();
+    assert_eq!(device.counts()[1..3], [2, 3]);
+    assert_ne!(
+        Superblock::read(device.as_ref()).unwrap().feature_incompat & recover,
+        0
+    );
+    mounted.finish().unwrap();
+    assert_eq!(device.counts()[1..3], [4, 6]);
+    assert_eq!(Arc::strong_count(&device), 1);
+    assert!(device.bytes() == original);
+
+    for finish_flush in [false, true] {
+        let device = strict_content_device(&original, true);
+        let mounted = open(&device, true).unwrap();
+        assert_eq!(Arc::strong_count(&device), 2);
+        let marked = device.bytes();
+        device.fail_flush.store(3, Ordering::SeqCst);
+        let error = if finish_flush {
+            mounted.finish().unwrap_err()
+        } else {
+            let error = mounted.flush().unwrap_err();
+            assert!(matches!(mounted.finish(), Err(Error::ReadOnly)));
+            error
+        };
+        assert!(
+            matches!(error, Error::Io(error) if error.to_string() == "flush callback returned 1")
+        );
+        assert_eq!(device.counts()[1..3], [2, 3]);
+        assert_eq!(Arc::strong_count(&device), 1);
+        assert!(device.bytes() == marked);
+        let failed = Superblock::read(device.as_ref()).unwrap();
+        assert!(!failed.is_clean());
+        assert_ne!(failed.feature_incompat & recover, 0);
+    }
+
+    let mut pending = original.clone();
+    crate::journal_apply::set_needs_recovery_in(&mut pending[1024..2048], true);
+    let device = strict_content_device(&pending, true);
+    assert!(matches!(
+        open(&device, true),
+        Err(Error::Unsupported(
+            "strict copy requires a clean casefold profile"
+        ))
+    ));
+    assert_eq!(device.counts()[1..3], [0, 0]);
+    assert_eq!(Arc::strong_count(&device), 1);
+    assert!(device.bytes() == pending);
+
+    let device = strict_content_device(&original, true);
+    assert!(
+        matches!(open(&device, false), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(device.counts()[..3], [0, 0, 0]);
+    assert_eq!(Arc::strong_count(&device), 1);
+    assert!(device.bytes() == original);
+    println!("Strict callback session: byte-identical finish, faults retained recovery with zero cleanup writes, refusals performed zero writes or flushes, context released");
+}
+
 enum StrictCopyStep {
     Create,
     Resize,

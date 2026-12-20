@@ -875,6 +875,10 @@ impl Filesystem {
     /// After any I/O failure, release ownership and reopen rather than reusing it.
     pub fn finish(mut self) -> Result<()> {
         self.flush()?;
+        self.finish_after_flush()
+    }
+
+    fn finish_after_flush(&mut self) -> Result<()> {
         if self.managed_recovery {
             self.refresh_metadata()?;
             if self.sb.last_orphan != 0 {
