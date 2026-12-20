@@ -12,15 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · trace the first writable casefold copy through the Rust and C boundaries.**
-Recover the exact-source [published checkpoint failure result](#a-private-write-fails-during-checkpoint-after-publication)
-from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing checkpoint evidence as the batch. After it
-passes, map the mount, create, resize, write, timestamp, flush and finish
-calls used by the Windows copy trace to their Rust and C entry points.
-Record the existing gates, which paths own the device and the operation
-guard, and the first missing requirement for a private adapter probe.
-Keep public casefold write refusal. Stop after that boundary review.
+**Next `do next` · verify a restricted private session through the callback device bridge.**
+Start with the [Windows copy boundary review](#the-windows-copy-boundary-for-a-private-casefold-probe).
+Use the existing read, write and flush callback device to open the strict
+fixture through the private checked constructor. Keep the resulting Rust
+session restricted to the checked lifecycle. Verify clean finish, an
+injected flush failure and zero writes on refused input. Require callback
+context ownership through finish and no cleanup writes after the fault.
+Keep the generic handle and public casefold write policy unchanged. Stop
+after this callback-backed mount and release result.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -46,8 +46,8 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | **Active.** Linux recovered the sparse pre-write state before publication. The published checkpoint failure kept recovery set locally. Exact-source Linux replay evidence is pending at push. Admission remains open. |
-| 7 | Deliver Windows and device integration | The guarded ordinary WinFsp copy and cold Linux readback passed. Strict refusal and read-only lookup passed. Writable casefold and hardware remain open. |
+| 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The boundary review identified the restricted callback-backed session as the first gap. Writable casefold and hardware remain open. |
 
 ## Route to a working card
 
@@ -175,6 +175,53 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The Windows copy boundary for a private casefold probe
+
+The review traces the archived ordinary `CopyFileW` run on library
+`494e147`, adapter `393665e` and the exact scratch patch retained with
+the run. The archive and patch hashes match their saved metadata. The
+trace bound inode 14 and generation 670 and retained that identity
+through the 5,123-byte resize and write and the modification-time update.
+The separate strict control refused checked mount before presenting a
+drive and opened the case variant read-only, with identical image bytes
+before and after both controls. The Rust and C routing below was reviewed
+at `77d5fad`.
+[Windows trace and adapter patch](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237420378/artifacts/16727028432) · [Cold Linux readback](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237420378/artifacts/16727253837) · [Strict control](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237419969/artifacts/16728285684)
+
+| Windows operation | C entry and Rust route | Ownership and existing gate |
+|---|---|---|
+| Open the checked image | `Mount::open_checked` → [`fs_ext4_mount_recovering_with_callbacks`](../src/capi.rs#L759) → `CallbackMount::Checked` → [`Filesystem::mount_recovering`](../src/fs.rs#L745) | The adapter opens a nonempty regular image with Windows sharing disabled, serializes file I/O with a mutex and owns the callback context. Rust borrows the context through the read, write and flush callbacks. Writable mount refuses CASEFOLD before replay or marker writes. |
+| Create the destination | `create` → [`fs_ext4_create`](../src/capi.rs#L1771) → `apply_create_bytes` → `guarded_create_bytes`. The trace then calls path stat to get the generation. | The operation guard covers resolve, staging and commit inside create. The stat is a separate call. [`fs_ext4_create_at`](../src/capi.rs#L2896) shows how to return the created attributes under the same guard with a resolved parent. Both routes on a generic handle still apply the volume write refusal. |
+| Resize to 5,123 bytes | `set_file_size` with allocation false → [`fs_ext4_truncate_ino`](../src/capi.rs#L2823) → `apply_truncate_ino` → [`guarded_truncate_from`](../src/fs/guarded_chmod.rs#L982) | The guard covers the volume check, live inode and generation check, and sparse grow commit. |
+| Write 5,123 bytes at offset zero | `write` → [`fs_ext4_pwrite_ino`](../src/capi.rs#L2802) → `apply_pwrite_ino` → [`pwrite_ino_in`](../src/fs/guarded_chmod.rs#L919) | The guarded Rust call checks the volume and live handle, stages the payload and commits. The trace performs separate inode stat for size and uses positional I/O. Append and constrained writes need their own qualification. |
+| Set modification time | `set_basic_info` → [`fs_ext4_utimens_ino`](../src/capi.rs#L2872) → `apply_utimens_ino` → [`utimens_ino_in`](../src/fs/guarded_chmod.rs#L1189) | The guard covers feature refusal, timestamp validation, live inode lookup and metadata commit. The traced access time is omitted. |
+| Flush | `flush` → [`fs_ext4_flush`](../src/capi.rs#L940) → [`Filesystem::flush`](../src/fs.rs#L914) → callback → `File::sync_all` | Rust checks mount and journal health and holds the journal lock. The adapter latches a flush error and refuses further checked writes. The private Linux test also runs flush under the mount operation guard, which faults the Rust handle on error. |
+| Release | `host.stop`, `host.unmount`, drop host, then `Arc::try_unwrap` → [`fs_ext4_finish`](../src/capi.rs#L1003) → [`Filesystem::finish`](../src/fs.rs#L876) | Finish consumes the handle on either outcome. The adapter retains the callback context and exclusive file until Rust returns. After an earlier flush failure the adapter reports failure and falls back to `fs_ext4_umount` on drop. The private probe needs the same fault retirement inside Rust so that dropping the mount also skips state restoration. |
+
+The first missing boundary is a restricted callback-backed session for
+the validated strict fixture. The existing callback constructor enters the
+ordinary recovery mount and deliberately cannot reach
+[`mount_strict_copy_checked`](../src/fs.rs#L777). The private constructor
+checks the exact clean one-group profile, ownership and selected small
+linear parent before it writes markers. Its callers and the scoped
+create, resize and content commit sequence are currently in the
+[fixture diagnostic](../tests/support/strict_casefold_content_plan.rs).
+Returning a generic writable handle would still hit
+[`write_refusal`](../src/fs.rs#L1350) on the traced mutations. The first
+probe should carry the private lifecycle in a restricted session and
+prove mount and release through the existing callback device on a
+disposable image.
+
+After that checkpoint, bind the selected parent and created file in the
+restricted session. Return the inode and generation from the guarded
+create, and route later callbacks using that handle. The trace patch
+selects the inode route by the filename `winfsp-traced.bin` and declines
+the ABI's wildcard generation. The probe needs an explicit session mode
+and a bound identity across alias lookup and reopen. The initial proof
+covers one regular-file copy and explicit release. Raw devices, general
+namespace operations and physical hardware remain outside that proof.
+This checkpoint is a source and evidence review.
+
 ### A private write fails during checkpoint after publication
 
 The test faults the first write to a final filesystem location after the
@@ -189,8 +236,9 @@ The [focused workflow](../.github/workflows/casefold-copy-reference.yml)
 recovers a copy with Linux. It compares the mounted and cold reports with
 the Linux-created full copy, including all 5,123 payload bytes, alias
 identity, two data blocks and the filesystem checker verdict. Exact-source
-verification is pending at push. Local evidence is under
+verification passed for `77d5fad`. Local evidence is under
 `casefold-evidence/checked-recovery-admission/strict-failed-checkpoint-ownership/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50566504867) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50566504867/artifacts/17341496758) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50566504922)
 
 ### A private write fails before journal publication
 
