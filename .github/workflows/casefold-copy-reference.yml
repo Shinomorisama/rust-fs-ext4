@@ -138,6 +138,12 @@ jobs:
             grep -Fq "Private checked content write:" tmp/strict-casefold-copy/copy-content-plan.log
             target/debug/examples/casefold_copy_reference --copy-content
             FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
+              cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_copy_callback_session_writes_the_bound_file -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/callback-write-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/callback-write-plan.log
+            grep -Fq "Strict callback write:" tmp/strict-casefold-copy/callback-write-plan.log
+            target/debug/examples/casefold_copy_reference --callback-write
+            FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_casefold_failed_checked_write_keeps_pre_write_ownership -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/failed-checked-write-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/failed-checked-write-plan.log
@@ -198,6 +204,7 @@ jobs:
             sha256sum -c create-grow.sha256
             sha256sum -c callback-grow.sha256
             sha256sum -c copy-content.sha256
+            sha256sum -c callback-write.sha256
             sha256sum -c failed-checked-write-content.sha256
             sha256sum -c failed-checked-checkpoint-content.sha256
             sha256sum -c copy-timestamp.sha256
@@ -227,6 +234,7 @@ jobs:
             grep -Fxq 'Linux and the checked driver agree on create followed by sparse resize in one session' session.log
             grep -Fxq 'Linux verifies 5123 zero bytes and zero allocated sectors after the private callback resize' session.log
             grep -Fxq 'Linux and the checked driver agree on the 5123-byte payload after create and resize in one session' session.log
+            grep -Fxq 'Linux verifies all 5123 payload bytes and two data blocks after the private callback write' session.log
             grep -Fxq 'Linux preserves the sparse file after a failed checked write before publication' session.log
             grep -Fxq 'Linux recovers the full payload after the first checked checkpoint write fails' session.log
             grep -Fxq 'Linux and the checked driver agree on the payload and modification time after one copy session' session.log

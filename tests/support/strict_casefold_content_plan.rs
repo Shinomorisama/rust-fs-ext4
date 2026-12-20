@@ -886,6 +886,84 @@ fn strict_copy_callback_session_grows_the_bound_file() {
     println!("Strict callback resize: inode {} generation {generation}, size {SIZE}, zero sectors, stale and wildcard refused with zero writes and flushes", child.ino);
 }
 
+#[test]
+fn strict_copy_callback_session_writes_the_bound_file() {
+    use crate::jbd2::read_checked_recovery_superblock;
+    use std::io::Write;
+
+    let payload: Vec<_> = (0..5123).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
+    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let original = std::fs::read(fixture).unwrap();
+    let device = strict_content_device(&original, true);
+    let mounted = open_strict_copy_callbacks(&device, true).unwrap();
+    let file = mounted.create(b"Copy-Probe.bin", 0o644).unwrap();
+    let child = file.identity;
+    let generation = child.generation.unwrap();
+    file.resize_empty(child, payload.len() as u64).unwrap();
+    let before_journal = read_checked_recovery_superblock(&mounted.fs)
+        .unwrap()
+        .unwrap();
+    let before_sb = Superblock::read(device.as_ref()).unwrap();
+    let before = device.counts();
+    for invalid in [
+        InodeRef::new(child.ino, generation.wrapping_add(1)),
+        InodeRef::any(child.ino),
+    ] {
+        assert!(matches!(
+            file.write_sparse(invalid, &payload),
+            Err(Error::Stale)
+        ));
+    }
+    assert!(matches!(
+        mounted.fs.apply_pwrite_ino(child, 0, &payload),
+        Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
+    ));
+    assert_eq!(device.counts()[1..3], before[1..3]);
+
+    file.write_sparse(child, &payload).unwrap();
+    let committed = read_checked_recovery_superblock(&mounted.fs)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (committed.sequence, committed.start),
+        (before_journal.sequence.wrapping_add(1), 0)
+    );
+    let after_sb = Superblock::read(device.as_ref()).unwrap();
+    assert_eq!(
+        (after_sb.free_blocks_count, after_sb.free_inodes_count),
+        (before_sb.free_blocks_count - 2, before_sb.free_inodes_count)
+    );
+    mounted.finish().unwrap();
+    assert_eq!(Arc::strong_count(&device), 1);
+
+    device.writable.store(false, Ordering::SeqCst);
+    let cold = Filesystem::mount_lazy(device.clone()).unwrap();
+    assert!(cold.sb.is_clean());
+    assert_eq!(
+        cold.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    let parent = cold.lookup_path_bytes(b"/fold_small").unwrap();
+    let alias = cold.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
+    assert_eq!(
+        (alias.inode, alias.name.as_slice()),
+        (child.ino, b"Copy-Probe.bin".as_slice())
+    );
+    let attr = cold.stat_ino(child).unwrap();
+    assert_eq!((attr.size, attr.blocks, attr.links_count), (5123, 16, 1));
+    let mut actual = vec![0; payload.len()];
+    assert_eq!(cold.read_ino(child, 0, &mut actual).unwrap(), payload.len());
+    assert_eq!(actual, payload);
+
+    let path = std::path::Path::new(&output).join("driver-callback-written.img");
+    let mut image = std::fs::File::create_new(path).unwrap();
+    image.write_all(&device.bytes()).unwrap();
+    image.sync_all().unwrap();
+    println!("Strict callback write: inode {} generation {generation}, 5123 bytes, two data blocks, stale and wildcard refused with zero writes and flushes", child.ino);
+}
+
 enum StrictCopyStep {
     Create,
     Resize,

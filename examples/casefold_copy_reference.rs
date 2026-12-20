@@ -275,7 +275,14 @@ fn prepare_ownership_occupancy(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn compare_released_file(dir: &Path, phase: &str, readback: &str, reference: &str, label: &str) {
+fn compare_released_file(
+    dir: &Path,
+    phase: &str,
+    readback: &str,
+    reference: &str,
+    label: &str,
+    data_blocks: u64,
+) {
     let path = dir.join(format!("{phase}.img"));
     let image = path.to_str().unwrap();
     let released = fs::read(image).unwrap();
@@ -293,7 +300,7 @@ fn compare_released_file(dir: &Path, phase: &str, readback: &str, reference: &st
     let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, phase);
     assert_eq!(
         (blocks, inodes),
-        (sb.free_blocks_count, sb.free_inodes_count - 1)
+        (sb.free_blocks_count - data_blocks, sb.free_inodes_count - 1)
     );
     assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
     assert!(fs::read(image).unwrap() == released);
@@ -311,7 +318,7 @@ fn compare_released_file(dir: &Path, phase: &str, readback: &str, reference: &st
 #[cfg(unix)]
 fn compare_checked_create(dir: &Path, route: &str) {
     let label = format!("{route}-create");
-    compare_released_file(dir, &format!("driver-{label}"), "empty", "empty", &label);
+    compare_released_file(dir, &format!("driver-{label}"), "empty", "empty", &label, 0);
     println!("Linux verifies one empty file after the private {route} create and release");
 }
 
@@ -653,12 +660,25 @@ fn main() {
                 "grown",
                 "linux-create-grown",
                 "callback-grow",
+                0,
             );
             println!("Linux verifies 5123 zero bytes and zero allocated sectors after the private callback resize");
             return;
         }
         Some("--create-grow") => return compare_copy_step(&dir, CopyComparison::CreateGrow),
         Some("--copy-content") => return compare_copy_step(&dir, CopyComparison::CreateGrowWrite),
+        Some("--callback-write") => {
+            compare_released_file(
+                &dir,
+                "driver-callback-written",
+                "full-content",
+                "linux-copy-content",
+                "callback-write",
+                2,
+            );
+            println!("Linux verifies all 5123 payload bytes and two data blocks after the private callback write");
+            return;
+        }
         Some("--copy-timestamp") => {
             return compare_copy_step(&dir, CopyComparison::CreateGrowWriteMtime)
         }

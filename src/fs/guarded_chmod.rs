@@ -167,6 +167,145 @@ impl StrictCopyFile<'_> {
             Ok(())
         })
     }
+
+    /// Fill both blocks of the sparse file in a single checked transaction.
+    fn write_sparse(&self, target: InodeRef, data: &[u8]) -> Result<()> {
+        let mut context = self.fs.chmod_operation()?;
+        if target != self.identity {
+            return Err(Error::Stale);
+        }
+        let (inode, raw) = self.fs.live_inode(target)?;
+        let bs = self.fs.sb.block_size() as usize;
+        let root = crate::extent::ExtentHeader::parse(&inode.block)?;
+        if !inode.is_file()
+            || !inode.has_extents()
+            || inode.has_inline_data()
+            || !root.is_leaf()
+            || root.entries != 0
+            || (inode.size, inode.blocks, inode.links_count) != (data.len() as u64, 0, 1)
+            || !(bs + 1..=2 * bs).contains(&data.len())
+            || self.fs.pwrite_chunk_blocks() < 2
+        {
+            return Err(Error::Unsupported(
+                "strict copy write requires a two-block sparse file",
+            ));
+        }
+
+        let (buf, size) =
+            self.fs
+                .stage_pwrite_chunk(target.ino, inode, raw, 0, data.len() as u64, data)?;
+        if size != data.len() as u64 {
+            return Err(Error::Corrupt("strict copy staged write size"));
+        }
+        self.verify_sparse_write(&buf, target, data)?;
+        self.fs.commit_guarded_buffer(&mut context, buf)?;
+        context.verify_committed(|| {
+            let after = self.fs.stat_ino(target)?;
+            let mut bytes = vec![0; data.len()];
+            if (after.size, after.blocks, after.links_count) != (size, (2 * bs / 512) as u64, 1)
+                || self.fs.read_ino(target, 0, &mut bytes)? != data.len()
+                || bytes != data
+            {
+                return Err(Error::Corrupt("strict copy write readback"));
+            }
+            Ok(())
+        })
+    }
+
+    fn verify_sparse_write(&self, buf: &BlockBuffer, target: InodeRef, data: &[u8]) -> Result<()> {
+        use crate::extent::{Extent, ExtentHeader, EXT4_EXT_NODE_SIZE};
+
+        let fs = self.fs;
+        let bs = fs.sb.block_size() as usize;
+        let bad_plan = || Error::Corrupt("strict copy staged write");
+        let (staged, _) = fs.buffered_inode_verified(buf, target.ino)?;
+        let root = ExtentHeader::parse(&staged.block)?;
+        if !staged.is_file()
+            || !staged.has_extents()
+            || staged.has_inline_data()
+            || target.generation != Some(staged.generation)
+            || (staged.size, staged.blocks, staged.links_count)
+                != (data.len() as u64, (2 * bs / 512) as u64, 1)
+            || !root.is_leaf()
+            || !(1..=2).contains(&root.entries)
+        {
+            return Err(bad_plan());
+        }
+        let mut blocks = Vec::with_capacity(2);
+        for bytes in staged
+            .block
+            .chunks_exact(EXT4_EXT_NODE_SIZE)
+            .skip(1)
+            .take(usize::from(root.entries))
+        {
+            let extent = Extent::parse(bytes)?;
+            if extent.uninitialized
+                || extent.logical_block as usize != blocks.len()
+                || !(1..=2).contains(&extent.length)
+                || blocks.len() + usize::from(extent.length) > 2
+            {
+                return Err(bad_plan());
+            }
+            blocks.extend(extent.physical_block..extent.physical_block + u64::from(extent.length));
+        }
+        let [first, second]: [u64; 2] = blocks.try_into().map_err(|_| bad_plan())?;
+        if first == second {
+            return Err(bad_plan());
+        }
+        fs.casefold_check_allocation(buf, [first, second])?;
+
+        // The private mount proved ownership from a clean bitmap, and create
+        // and sparse resize could not allocate data. Account for this write
+        // by checking the exact bitmap, counters and set of staged blocks.
+        let mut expected = BlockBuffer::new(fs.sb.block_size());
+        let group = fs.casefold_current_descriptor(&expected, 0, fs.sb.blocks_count)?;
+        let sb = Superblock::parse(fs.read_block(0)?[1024..2048].to_vec())?;
+        let bitmap = fs.read_block(group.block_bitmap)?;
+        let coverage = (fs.sb.blocks_per_group as usize).div_ceil(8);
+        let bits = bitmap.get(..coverage).ok_or_else(bad_plan)?;
+        if group.flags().contains(bgd::BgdFlags::BLOCK_UNINIT)
+            || group.free_blocks_count < 2
+            || sb.free_blocks_count != u64::from(group.free_blocks_count)
+            || !fs.csum.verify_superblock(&sb.raw)
+            || crate::checksum::linux_crc32c(fs.csum.seed, bits) != group.block_bitmap_csum
+        {
+            return Err(bad_plan());
+        }
+        for block in [first, second] {
+            let bit = (block - u64::from(fs.sb.first_data_block)) as u32;
+            if crate::alloc::bit_is_set(bits, bit) {
+                return Err(bad_plan());
+            }
+            fs.buffer_mark_block_run_used(&mut expected, block, 1)?;
+        }
+        fs.buffer_patch_bgd_counters(&mut expected, 0, -2, 0, 0)?;
+        fs.buffer_patch_sb_counters(&mut expected, -2, 0)?;
+
+        let (table, offset) = bgd::locate_inode(&fs.sb, &fs.groups, target.ino)?;
+        let staged_table = buf
+            .dirty
+            .get(&table)
+            .filter(|bytes| bytes.len() == bs)
+            .ok_or_else(bad_plan)?;
+        let live_table = fs.read_block(table)?;
+        let offset = offset as usize;
+        let end = offset + usize::from(fs.sb.inode_size);
+        let mut tail = vec![0; bs];
+        tail[..data.len() - bs].copy_from_slice(&data[bs..]);
+        if staged_table[..offset] != live_table[..offset]
+            || staged_table[end..] != live_table[end..]
+            || buf.dirty.get(&first).map(Vec::as_slice) != Some(&data[..bs])
+            || buf.dirty.get(&second) != Some(&tail)
+            || buf.dirty.len() != expected.dirty.len() + 3
+            || expected
+                .dirty
+                .iter()
+                .any(|(block, bytes)| buf.dirty.get(block) != Some(bytes))
+        {
+            return Err(bad_plan());
+        }
+        Ok(())
+    }
 }
 
 impl Filesystem {
