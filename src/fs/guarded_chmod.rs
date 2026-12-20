@@ -35,6 +35,17 @@ impl MountOperation<'_> {
         failure.complete = result.is_ok();
         result
     }
+
+    fn verify_committed(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        // A failed readback must prevent a clean release after a durable commit.
+        let mut failure = EffectFailure {
+            failed: &self.fs.operation_failed,
+            complete: false,
+        };
+        let result = check();
+        failure.complete = result.is_ok();
+        result
+    }
 }
 
 impl Drop for MountOperation<'_> {
@@ -74,7 +85,7 @@ impl<T: Send + Sync> StrictCallbackSession<T> {
         })
     }
 
-    fn create(&self, name: &[u8], mode: u16) -> Result<InodeRef> {
+    fn create(&self, name: &[u8], mode: u16) -> Result<StrictCopyFile<'_>> {
         let mut context = self.fs.chmod_operation()?;
         let plan = self.fs.plan_create_at(self.parent, name, mode)?;
         // Require the checked linear validator and refuse staged directory growth.
@@ -87,15 +98,11 @@ impl<T: Send + Sync> StrictCallbackSession<T> {
         let child = InodeRef::new(plan.ino, staged.generation);
         self.fs.commit_create_in(&mut context, plan)?;
 
-        // The transaction is durable. If readback fails, retire the session
-        // without reporting a successful create or clearing recovery at finish.
-        let mut readback = EffectFailure {
-            failed: &self.fs.operation_failed,
-            complete: false,
-        };
-        self.fs.stat_ino(child)?;
-        readback.complete = true;
-        Ok(child)
+        context.verify_committed(|| self.fs.stat_ino(child).map(|_| ()))?;
+        Ok(StrictCopyFile {
+            fs: &self.fs,
+            identity: child,
+        })
     }
 
     fn flush(&self) -> Result<()> {
@@ -113,6 +120,52 @@ impl<T> Drop for StrictCallbackSession<T> {
     fn drop(&mut self) {
         // Only explicit finish can release this session cleanly.
         self.fs.operation_failed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The generation-bound file created by this session. Borrowing the mount
+/// ties later callbacks to that session and prevents release during their use.
+#[allow(dead_code)] // Exercised by the private copy comparison.
+struct StrictCopyFile<'a> {
+    fs: &'a Filesystem,
+    identity: InodeRef,
+}
+
+#[allow(dead_code)]
+impl StrictCopyFile<'_> {
+    fn resize_empty(&self, target: InodeRef, size: u64) -> Result<()> {
+        let mut context = self.fs.chmod_operation()?;
+        if target != self.identity {
+            return Err(Error::Stale);
+        }
+        let (inode, raw) = self.fs.live_inode(target)?;
+        if !inode.is_file()
+            || !inode.has_extents()
+            || inode.has_inline_data()
+            || (inode.size, inode.blocks, inode.links_count) != (0, 0, 1)
+            || size == 0
+        {
+            return Err(Error::Unsupported(
+                "strict copy resize requires an empty extent file and positive size",
+            ));
+        }
+        if size > self.fs.max_file_size(&inode) {
+            return Err(Error::FileTooLarge);
+        }
+
+        let raw = self
+            .fs
+            .build_sparse_grow_inode(target.ino, &inode, raw, size)?;
+        self.fs.commit_metadata_in(&mut context, target.ino, &raw)?;
+        context.verify_committed(|| {
+            let after = self.fs.stat_ino(target)?;
+            if (after.size, after.blocks, after.links_count) != (size, 0, 1)
+                || after.block != inode.block
+            {
+                return Err(Error::Corrupt("strict copy resize readback"));
+            }
+            Ok(())
+        })
     }
 }
 

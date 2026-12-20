@@ -275,8 +275,7 @@ fn prepare_ownership_occupancy(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn compare_checked_create(dir: &Path, route: &str) {
-    let phase = format!("driver-{route}-create");
+fn compare_released_file(dir: &Path, phase: &str, readback: &str, reference: &str, label: &str) {
     let path = dir.join(format!("{phase}.img"));
     let image = path.to_str().unwrap();
     let released = fs::read(image).unwrap();
@@ -284,14 +283,14 @@ fn compare_checked_create(dir: &Path, route: &str) {
     let sb = Superblock::parse(input[1024..2048].to_vec()).unwrap();
     save(
         dir,
-        &phase,
-        guest_kernel_read(image, &content_guest("empty")),
+        phase,
+        guest_kernel_read(image, &content_guest(readback)),
     );
     assert_eq!(
         fs::read(dir.join(format!("{phase}.json"))).unwrap(),
-        fs::read(dir.join("empty.json")).unwrap()
+        fs::read(dir.join(format!("{reference}.json"))).unwrap()
     );
-    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, &phase);
+    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, phase);
     assert_eq!(
         (blocks, inodes),
         (sb.free_blocks_count, sb.free_inodes_count - 1)
@@ -299,7 +298,7 @@ fn compare_checked_create(dir: &Path, route: &str) {
     assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
     assert!(fs::read(image).unwrap() == released);
     fs::write(
-        dir.join(format!("{route}-create.sha256")),
+        dir.join(format!("{label}.sha256")),
         format!(
             "{}  fixture.img\n{}  {phase}.img\n",
             sha256_hex(&input),
@@ -307,6 +306,12 @@ fn compare_checked_create(dir: &Path, route: &str) {
         ),
     )
     .unwrap();
+}
+
+#[cfg(unix)]
+fn compare_checked_create(dir: &Path, route: &str) {
+    let label = format!("{route}-create");
+    compare_released_file(dir, &format!("driver-{label}"), "empty", "empty", &label);
     println!("Linux verifies one empty file after the private {route} create and release");
 }
 
@@ -641,6 +646,17 @@ fn main() {
         Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),
         Some("--checked-create") => return compare_checked_create(&dir, "checked"),
         Some("--callback-create") => return compare_checked_create(&dir, "callback"),
+        Some("--callback-grow") => {
+            compare_released_file(
+                &dir,
+                "driver-callback-grown",
+                "grown",
+                "linux-create-grown",
+                "callback-grow",
+            );
+            println!("Linux verifies 5123 zero bytes and zero allocated sectors after the private callback resize");
+            return;
+        }
         Some("--create-grow") => return compare_copy_step(&dir, CopyComparison::CreateGrow),
         Some("--copy-content") => return compare_copy_step(&dir, CopyComparison::CreateGrowWrite),
         Some("--copy-timestamp") => {

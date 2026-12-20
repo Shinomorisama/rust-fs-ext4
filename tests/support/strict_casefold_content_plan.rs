@@ -755,7 +755,7 @@ fn strict_copy_callback_session_creates_a_bound_file() {
     drop(active);
     assert_eq!(device.counts()[1..3], before[1..3]);
 
-    let child = mounted.create(NAME, 0o644).unwrap();
+    let child = mounted.create(NAME, 0o644).unwrap().identity;
     let generation = child.generation.unwrap();
     let after = device.counts();
     assert!(after[1] > before[1] && after[2] > before[2]);
@@ -797,6 +797,93 @@ fn strict_copy_callback_session_creates_a_bound_file() {
     file.write_all(&device.bytes()).unwrap();
     file.sync_all().unwrap();
     println!("Strict callback create: inode {} generation {generation}, one transaction, duplicate refused with zero writes and flushes", child.ino);
+}
+
+#[test]
+fn strict_copy_callback_session_grows_the_bound_file() {
+    use crate::jbd2::read_checked_recovery_superblock;
+    use std::io::Write;
+
+    const SIZE: u64 = 5123;
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE")
+        .expect("set FS_EXT4_STRICT_CASEFOLD_POST_CREATE to the populated pre-create image");
+    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let original = std::fs::read(fixture).unwrap();
+    let device = strict_content_device(&original, true);
+    let mounted = open_strict_copy_callbacks(&device, true).unwrap();
+    let journal = || {
+        read_checked_recovery_superblock(&mounted.fs)
+            .unwrap()
+            .unwrap()
+    };
+    let start = journal().sequence;
+    let file = mounted.create(b"Copy-Probe.bin", 0o644).unwrap();
+    let child = file.identity;
+    let generation = child.generation.unwrap();
+    let created = mounted.fs.stat_ino(child).unwrap();
+    assert_eq!(
+        (created.size, created.blocks, created.links_count),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        (journal().sequence, journal().start),
+        (start.wrapping_add(1), 0)
+    );
+
+    let before = device.counts();
+    for invalid in [
+        InodeRef::new(child.ino, generation.wrapping_add(1)),
+        InodeRef::any(child.ino),
+    ] {
+        assert!(matches!(
+            file.resize_empty(invalid, SIZE),
+            Err(Error::Stale)
+        ));
+    }
+    assert!(matches!(
+        mounted.fs.apply_truncate_ino(child, SIZE),
+        Err(Error::UnsupportedIncompat(bits)) if bits == features::Incompat::CASEFOLD.bits()
+    ));
+    assert_eq!(device.counts()[1..3], before[1..3]);
+
+    file.resize_empty(child, SIZE).unwrap();
+    assert_eq!(device.counts()[1..3], [before[1] + 7, before[2] + 4]);
+    let grown = mounted.fs.stat_ino(child).unwrap();
+    assert_eq!((grown.size, grown.blocks, grown.links_count), (SIZE, 0, 1));
+    assert_eq!(grown.block, created.block);
+    let committed = journal();
+    assert_eq!(
+        (committed.sequence, committed.start),
+        (start.wrapping_add(2), 0)
+    );
+    mounted.finish().unwrap();
+    assert_eq!(Arc::strong_count(&device), 1);
+
+    device.writable.store(false, Ordering::SeqCst);
+    let cold = Filesystem::mount_lazy(device.clone()).unwrap();
+    assert!(cold.sb.is_clean());
+    assert_eq!(
+        cold.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    let parent = cold.lookup_path_bytes(b"/fold_small").unwrap();
+    let alias = cold.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
+    assert_eq!(
+        (alias.inode, alias.name.as_slice()),
+        (child.ino, b"Copy-Probe.bin".as_slice())
+    );
+    let mut payload = vec![0xff; SIZE as usize];
+    assert_eq!(
+        cold.read_ino(child, 0, &mut payload).unwrap(),
+        payload.len()
+    );
+    assert!(payload.iter().all(|&byte| byte == 0));
+
+    let path = std::path::Path::new(&output).join("driver-callback-grown.img");
+    let mut image = std::fs::File::create_new(path).unwrap();
+    image.write_all(&device.bytes()).unwrap();
+    image.sync_all().unwrap();
+    println!("Strict callback resize: inode {} generation {generation}, size {SIZE}, zero sectors, stale and wildcard refused with zero writes and flushes", child.ino);
 }
 
 enum StrictCopyStep {
