@@ -703,6 +703,7 @@ fn main() {
         Some("--timestamp") => return compare_copy_step(&dir, CopyComparison::ModificationTime),
         Some("--checked-create") => return compare_checked_create(&dir, "checked"),
         Some("--callback-create") => return compare_checked_create(&dir, "callback"),
+        Some("--probe-create") => return compare_checked_create(&dir, "probe"),
         Some("--callback-grow") => {
             compare_released_file(
                 &dir,

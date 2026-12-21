@@ -36,7 +36,7 @@ impl MountOperation<'_> {
         result
     }
 
-    fn verify_committed(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn verify_committed<T>(&self, check: impl FnOnce() -> Result<T>) -> Result<T> {
         // A failed readback must prevent a clean release after a durable commit.
         let mut failure = EffectFailure {
             failed: &self.fs.operation_failed,
@@ -86,6 +86,10 @@ impl<T: Send + Sync> StrictCallbackSession<T> {
     }
 
     fn create(&self, name: &[u8], mode: u16) -> Result<StrictCopyFile<'_>> {
+        self.create_with_attr(name, mode).map(|(file, _)| file)
+    }
+
+    fn create_with_attr(&self, name: &[u8], mode: u16) -> Result<(StrictCopyFile<'_>, Inode)> {
         let mut context = self.fs.chmod_operation()?;
         let plan = self.fs.plan_create_at(self.parent, name, mode)?;
         // Require the checked linear validator and refuse staged directory growth.
@@ -98,11 +102,14 @@ impl<T: Send + Sync> StrictCallbackSession<T> {
         let child = InodeRef::new(plan.ino, staged.generation);
         self.fs.commit_create_in(&mut context, plan)?;
 
-        context.verify_committed(|| self.fs.stat_ino(child).map(|_| ()))?;
-        Ok(StrictCopyFile {
-            fs: &self.fs,
-            identity: child,
-        })
+        let attr = context.verify_committed(|| self.fs.stat_ino(child))?;
+        Ok((
+            StrictCopyFile {
+                fs: &self.fs,
+                identity: child,
+            },
+            attr,
+        ))
     }
 
     fn flush(&self) -> Result<()> {
@@ -120,6 +127,73 @@ impl<T> Drop for StrictCallbackSession<T> {
     fn drop(&mut self) {
         // Only explicit finish can release this session cleanly.
         self.fs.operation_failed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Owned session for the disposable WinFsp copy probe.
+#[cfg(feature = "winfsp-copy-probe")]
+pub struct WinFspCopyProbe<T> {
+    session: StrictCallbackSession<T>,
+    identity: Arc<()>,
+    created: bool,
+}
+
+/// File identity bound to a probe session. It can outlive that session.
+#[cfg(feature = "winfsp-copy-probe")]
+pub struct WinFspProbeFile {
+    session: Arc<()>,
+    inode: InodeRef,
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
+impl WinFspProbeFile {
+    pub fn inode(&self) -> InodeRef {
+        self.inode
+    }
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
+impl<T: Send + Sync> WinFspCopyProbe<T> {
+    /// Open the fixed probe parent using callbacks backed by the owned context.
+    ///
+    /// # Safety
+    /// The callbacks must accept a pointer to `T` and synchronize access to it.
+    /// The context must own exclusive access to the verified disposable regular
+    /// image through drop. The flush callback must report durability.
+    pub unsafe fn mount(context: Box<T>, cfg: crate::capi::fs_ext4_blockdev_cfg_t) -> Result<Self> {
+        Ok(Self {
+            session: unsafe { StrictCallbackSession::mount(context, cfg, b"/fold_small") }?,
+            identity: Arc::new(()),
+            created: false,
+        })
+    }
+
+    /// Create the one probe destination and return its verified attributes.
+    pub fn create(&mut self) -> Result<(WinFspProbeFile, Inode)> {
+        if self.created {
+            return Err(Error::AlreadyExists);
+        }
+        let (file, attr) = self.session.create_with_attr(b"Copy-Probe.bin", 0o644)?;
+        let file = WinFspProbeFile {
+            session: self.identity.clone(),
+            inode: file.identity,
+        };
+        self.created = true;
+        Ok((file, attr))
+    }
+
+    /// Read attributes only for a file created by this session.
+    pub fn stat(&self, file: &WinFspProbeFile) -> Result<Inode> {
+        if !Arc::ptr_eq(&self.identity, &file.session) {
+            return Err(Error::Stale);
+        }
+        let _context = self.session.fs.chmod_operation()?;
+        self.session.fs.stat_ino(file.inode)
+    }
+
+    /// Consume the session and release the backing image.
+    pub fn finish(self) -> Result<()> {
+        self.session.finish()
     }
 }
 

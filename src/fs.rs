@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex};
 
 mod guarded_chmod;
 
+#[cfg(feature = "winfsp-copy-probe")]
+#[doc(hidden)]
+pub use guarded_chmod::{WinFspCopyProbe, WinFspProbeFile};
+
 /// In-memory accumulator for journaled multi-block writes. Each helper
 /// mutation reads the latest version of a block (from this buffer if
 /// already touched, else from disk via the live `Filesystem`) and writes

@@ -618,6 +618,14 @@ fn open_strict_copy_callbacks(
     device: &Arc<Device>,
     with_flush: bool,
 ) -> Result<StrictCallbackSession<Arc<Device>>> {
+    let cfg = strict_copy_callback_config(device, with_flush);
+    unsafe { StrictCallbackSession::mount(Box::new(device.clone()), cfg, b"/fold_small") }
+}
+
+fn strict_copy_callback_config(
+    device: &Device,
+    with_flush: bool,
+) -> crate::capi::fs_ext4_blockdev_cfg_t {
     use crate::capi::fs_ext4_blockdev_cfg_t;
     use std::ffi::c_void;
 
@@ -638,15 +646,85 @@ fn open_strict_copy_callbacks(
         i32::from(device.flush().is_err())
     }
 
-    let cfg = fs_ext4_blockdev_cfg_t {
+    fs_ext4_blockdev_cfg_t {
         context: std::ptr::null_mut(),
         size_bytes: device.size_bytes(),
         block_size: 0,
         read: Some(read),
         write: Some(write),
         flush: with_flush.then_some(flush),
+    }
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
+#[test]
+fn winfsp_copy_probe_binds_one_created_file() {
+    use crate::fs::WinFspCopyProbe;
+    use std::io::Write;
+
+    let fixture = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_POST_CREATE").unwrap();
+    let output = std::env::var_os("FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT").unwrap();
+    let original = std::fs::read(fixture).unwrap();
+    let device = strict_content_device(&original, true);
+    let other_device = strict_content_device(&original, true);
+    let mount = |device: &Arc<Device>| unsafe {
+        WinFspCopyProbe::mount(
+            Box::new(device.clone()),
+            strict_copy_callback_config(device, true),
+        )
     };
-    unsafe { StrictCallbackSession::mount(Box::new(device.clone()), cfg, b"/fold_small") }
+    let mut session = mount(&device).unwrap();
+    let mut other = mount(&other_device).unwrap();
+    assert_eq!(Arc::strong_count(&device), 2);
+    let (file, attr) = session.create().unwrap();
+    let (other_file, _) = other.create().unwrap();
+    assert_eq!(file.inode().ino, other_file.inode().ino);
+    assert_eq!(file.inode().generation, Some(attr.generation));
+    assert!(attr.is_file());
+    assert_eq!(
+        (attr.mode & 0o777, attr.size, attr.blocks, attr.links_count),
+        (0o644, 0, 0, 1)
+    );
+    assert_eq!(session.stat(&file).unwrap().generation, attr.generation);
+
+    let before = device.counts();
+    let other_before = other_device.counts();
+    assert!(matches!(session.create(), Err(Error::AlreadyExists)));
+    assert!(matches!(session.stat(&other_file), Err(Error::Stale)));
+    assert!(matches!(other.stat(&file), Err(Error::Stale)));
+    assert_eq!(device.counts(), before);
+    assert_eq!(other_device.counts(), other_before);
+
+    session.finish().unwrap();
+    assert_eq!(Arc::strong_count(&device), 1);
+    assert!(matches!(other.stat(&file), Err(Error::Stale)));
+    assert_eq!(other_device.counts(), other_before);
+    other.finish().unwrap();
+    assert_eq!(Arc::strong_count(&other_device), 1);
+
+    device.writable.store(false, Ordering::SeqCst);
+    let cold = Filesystem::mount_lazy(device.clone()).unwrap();
+    assert!(cold.sb.is_clean());
+    assert_eq!(
+        cold.sb.feature_incompat & features::Incompat::RECOVER.bits(),
+        0
+    );
+    let parent = cold.lookup_path_bytes(b"/fold_small").unwrap();
+    let alias = cold.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
+    assert_eq!(
+        (alias.inode, alias.name.as_slice()),
+        (file.inode().ino, b"Copy-Probe.bin".as_slice())
+    );
+    assert_eq!(
+        cold.stat_ino(file.inode()).unwrap().generation,
+        attr.generation
+    );
+
+    let path = std::path::Path::new(&output).join("driver-probe-create.img");
+    let mut image = std::fs::File::create_new(path).unwrap();
+    image.write_all(&device.bytes()).unwrap();
+    image.sync_all().unwrap();
+    println!("WinFsp copy probe: inode {} generation {}, repeated create and foreign file handle performed zero device I/O, finish released its context", file.inode().ino, attr.generation);
 }
 
 #[test]

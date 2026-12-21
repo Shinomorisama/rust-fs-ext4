@@ -87,6 +87,8 @@ required-features = ["cli"]
 # completions -- is rust-fs-core's `cli` feature, turned on only here, so
 # the static library gains nothing. clap is MIT/Apache-2.0.
 cli = ["dep:clap", "rust-fs-core/cli"]
+# Disposable-image integration probes use the private checked callback session.
+winfsp-copy-probe = []
 
 [dependencies]
 crc32c = "0.6"
