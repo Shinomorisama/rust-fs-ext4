@@ -12,16 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · review the boundary for a disposable Windows copy probe.**
-Recover the exact-source [failed callback flush result](#the-private-callback-copy-survives-a-failed-flush)
-from the [focused workflow](https://github.com/Shinomorisama/rust-fs-ext4/actions/workflows/casefold-copy-reference.yml?query=branch%3Acasefold-rw).
-Resolve any failed or missing evidence as the batch. After it passes,
-map the existing WinFsp copy trace to the private callback session from
-mount through finish. Record how the disposable probe would bind the
-created inode and generation, reject calls outside that scope, and
-propagate flush or finish failure to Windows. Identify the smallest
-missing boundary and confirm the pinned runner and fixture inputs for it.
-Keep public casefold write refusal. Stop after this one review in the handoff.
+**Next `do next` · prove a probe-only Windows copy session can return a bound create handle.**
+Use the [Windows boundary review](#the-windows-copy-needs-a-session-and-a-bound-file-handle)
+and its verified Linux fixture. Implement the smallest test-build boundary
+that owns the exclusive image and callback context, opens the admitted
+parent, and returns the created inode, generation and attributes through
+the same guarded create. Prove that a second create and an identity from
+another session refuse before device writes and that explicit finish
+consumes the session. Keep public casefold write refusal. Stop after
+this one boundary check on the disposable image.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -48,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The complete private callback copy passed explicit flush and clean release. A failed flush now has a retained recovery case for the same copy. Exact-source comparison is pending at push. Writable casefold and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The complete private callback copy passed clean release and failed-flush recovery in the Linux VM. The Windows review identified the missing test-build session and file-handle boundary. Writable WinFsp and hardware remain open. |
 
 ## Route to a working card
 
@@ -80,10 +79,11 @@ demonstrated blocker and repeat that comparison before adding cases.
 
 ### Decisions that prevent rework
 
-- **Make the inputs reproducible before they expire.** GitHub lists the
-  Windows casefold fixture **14466114990** expiring Dec 18, 2026, ordinary
-  inputs **14789346547 / 14803971622** Dec 23, and the copy archives Jan 8,
-  2027 (UTC). Use [same-run artifacts](https://docs.github.com/en/actions/tutorials/store-and-share-data)
+- **Make the inputs reproducible before they expire.** The historical
+  Windows casefold fixture **14466114990** is unavailable on GitHub. The
+  ordinary inputs **14789346547 / 14803971622** expire December 23, 2026
+  UTC. The Windows boundary review records the verified replacement
+  fixture and its producer. Use [same-run artifacts](https://docs.github.com/en/actions/tutorials/store-and-share-data)
   between producer and consumer jobs. Verify source, recipe, guest profile
   and digests at both ends. Rebuilds can have different timestamps, block
   choices and inode numbers. Compare semantic results across builds and
@@ -176,6 +176,65 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The Windows copy needs a session and a bound file handle
+
+At `fe820a7` the existing WinFsp trace checker accepted the archived
+`CopyFileW` log and reproduced its saved trace from `mount.log`. The
+archive and decoded patch match their recorded digests, and the patch
+passes `git apply --check` on adapter `393665e`. The ordinary trace
+resized and wrote 5,123 bytes at offset zero, set modification time,
+closed the file, then reopened it for a file flush before volume finish.
+Resize, write and modification time all reported inode 14 and generation
+670. The strict Windows control covers the older read-only/refusal path.
+[Windows trace and patch](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237420378/artifacts/16727028432) · [Cold Linux baseline](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237420378/artifacts/16727253837) · [Strict control](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237419969/artifacts/16728285684)
+
+| WinFsp step | Private callback route for the disposable probe |
+|---|---|
+| Mount | Select an explicit probe mode in the test build. Open one verified regular image with exclusive sharing. The private session owns the synchronized callback context through finish. Admission verifies the strict one-group profile and the fixed `/fold_small` parent before any marker writes. |
+| Create | Admit one new regular destination, `X:\fold_small\Copy-Probe.bin`. Publish the inode, generation and attributes together from the guarded create readback. Keep the identity with the session and in the WinFsp file context. The ordinary trace patch binds after a separate path stat. |
+| Resize and write | Route `SetFileSize` with allocation false to `resize_empty`. Route the complete 5,123-byte, offset-zero, non-append and non-constrained write to `write_sparse`. Require the same session and exact generation on each call. |
+| Set modification time | Route the traced explicit modification time to `set_mtime`. Preserve the access time and verify the same generation in the returned attributes. |
+| Close and reopen | Close drops the file context. The session retains the binding across close. A reopen or case-variant lookup resolves within the admitted parent and must match the stored inode and generation before returning file info, reading or flushing. Refuse delete intent when granted access is checked, before WinFsp reaches its void cleanup callback. |
+| Flush and finish | Return the failed flush as a WinFsp I/O error and retire the session. Stop and drop the host, drain all calls, then consume the private session on finish. Retain image ownership until it returns. Any flush or finish failure yields a failing release result even if the drive disappeared. Preserve the marked image for Linux recovery. |
+
+The smallest missing boundary is an owned, probe-only session handle
+and the file identity it returns at create. `StrictCopyFile` currently
+borrows the Rust session. WinFsp needs a value it can keep across calls
+and reopen, tied to the same session. Ordinary `fs_ext4_fs_t` and its C
+operations continue to enforce the public casefold write refusal. The
+probe should admit the fixed new file and refuse unrelated paths, wildcard
+generations, second creates, overwrite, rename, delete, allocation requests,
+and raw or partition-backed images before any mutation. The older trace
+patch and ordinary `--checked` mode remain controls.
+[Private session and callbacks](../src/fs/guarded_chmod.rs#L61) · [Strict admission](../src/fs.rs#L777) · [Ordinary callback mount](../src/capi.rs#L759) · [Trace checker](../tests/c_smoke/winfsp_checked.py#L134)
+
+The successful baseline used GitHub-hosted `windows-latest`, adapter
+`393665e6cf7277422385154deeb8d2e4401dfa93`, core
+`f62c1173141ab21f37eec8708682009e2aa6e760`, WinFsp Rust bindings
+`59ab48bca2a67c95d4eba640343b6b80b87bb6ea`, LLVM-MinGW `20260421`,
+and target `x86_64-pc-windows-gnullvm`. The runner image, installed WinFsp
+and Rust stable are moving inputs. Record their versions on a new run.
+The existing workflow dispatch chooses ordinary trace or strict refusal.
+Its ordinary fixture `14789346547` was available at review and expires
+December 23, 2026 UTC. The strict control's hard-coded artifact
+`14466114990` returned HTTP 404. Its local archive and image still match
+the checked workflow's historical digests. The archive is under
+`casefold-evidence/checked-recovery-admission/strict-casefold-copy-trace/`.
+[Runner record](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/49237420378/job/151475536060) · [Workflow](../.github/workflows/casefold-winfsp-checked.yml) · [Ordinary fixture](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/45109907490/artifacts/14789346547)
+
+For the new probe, the retained Linux pre-create `fixture.img` in
+artifact `17402718161` has source `fe820a7` and SHA-256
+`ef210aff99537f77040dff08523dc3dfa826e9a20537dfc6d26f09ba5b925209`.
+It is the same input used by the verified private copy and recovery
+tests. A new workflow should generate the equivalent pre-create image
+with `casefold_copy_reference --content-reference` in the pinned Linux
+harness and pass it to Windows in the same run. Verify the producer
+source, manifest and image digest before mounting a writable copy. Return
+the released Windows image to Linux for alias-first readback and all five
+filesystem checks. This review used the saved Windows runs and Linux
+evidence. A new Windows build and mount remain pending.
+[Linux fixture and manifest](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50716524300/artifacts/17402718161) · [Fixture producer](../examples/casefold_copy_reference.rs#L150)
+
 ### The private callback copy survives a failed flush
 
 The focused test injects an error into the explicit flush callback after
@@ -189,8 +248,9 @@ the recovery mount and a fresh read-only mount. The comparison checks the
 alias, exact spelling, all 5,123 bytes, two data blocks, access and
 modification times, and all five filesystem checker passes. It checks
 that Linux clears RECOVER and records the filesystem state separately.
-Exact-source Linux VM verification is pending at push. Local evidence is
+Exact-source Linux VM verification passed for `fe820a7`. Local evidence is
 under `casefold-evidence/checked-recovery-admission/strict-callback-flush-failure/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50716524300) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50716524300/artifacts/17402718161)
 
 ### The private callback copy flushes and releases cleanly
 
