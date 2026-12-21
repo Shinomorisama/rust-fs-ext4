@@ -238,6 +238,11 @@ impl<T: Send + Sync> WinFspCopyProbe<T> {
         })
     }
 
+    /// Flush the checked session without releasing the backing image.
+    pub fn flush(&self) -> Result<()> {
+        self.session.flush()
+    }
+
     /// Consume the session and release the backing image.
     pub fn finish(self) -> Result<()> {
         self.session.finish()
