@@ -659,6 +659,17 @@ fn strict_copy_callback_config(
 #[cfg(feature = "winfsp-copy-probe")]
 #[test]
 fn winfsp_copy_probe_binds_one_created_file() {
+    winfsp_copy_probe_create(false);
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
+#[test]
+fn winfsp_copy_probe_reopens_the_bound_file() {
+    winfsp_copy_probe_create(true);
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
+fn winfsp_copy_probe_create(reopen: bool) {
     use crate::fs::WinFspCopyProbe;
     use std::io::Write;
 
@@ -676,6 +687,12 @@ fn winfsp_copy_probe_binds_one_created_file() {
     let mut session = mount(&device).unwrap();
     let mut other = mount(&other_device).unwrap();
     assert_eq!(Arc::strong_count(&device), 2);
+    let before_create = device.counts();
+    assert!(matches!(
+        session.reopen(b"copy-probe.bin"),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(device.counts(), before_create);
     let (file, attr) = session.create().unwrap();
     let (other_file, _) = other.create().unwrap();
     assert_eq!(file.inode().ino, other_file.inode().ino);
@@ -686,6 +703,39 @@ fn winfsp_copy_probe_binds_one_created_file() {
         (0o644, 0, 0, 1)
     );
     assert_eq!(session.stat(&file).unwrap().generation, attr.generation);
+
+    let file = if reopen {
+        let created = file.inode();
+        drop(file);
+        let before = device.counts();
+        let (reopened, reopened_attr) = session.reopen(b"copy-probe.bin").unwrap();
+        assert_eq!(reopened.inode(), created);
+        assert_eq!(reopened_attr.generation, attr.generation);
+        assert_eq!(
+            (
+                reopened_attr.mode,
+                reopened_attr.size,
+                reopened_attr.blocks,
+                reopened_attr.links_count
+            ),
+            (attr.mode, attr.size, attr.blocks, attr.links_count)
+        );
+        assert_eq!(
+            session.reopen(b"Copy-Probe.bin").unwrap().0.inode(),
+            created
+        );
+        for name in [b"README".as_slice(), b"missing", b".", b".."] {
+            assert!(matches!(session.reopen(name), Err(Error::NotFound)));
+        }
+        assert!(matches!(
+            session.reopen(b"fold_small/copy-probe.bin"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(device.counts()[1..3], before[1..3]);
+        reopened
+    } else {
+        file
+    };
 
     let before = device.counts();
     let other_before = other_device.counts();
@@ -720,11 +770,20 @@ fn winfsp_copy_probe_binds_one_created_file() {
         attr.generation
     );
 
-    let path = std::path::Path::new(&output).join("driver-probe-create.img");
+    let name = if reopen {
+        "driver-probe-reopen.img"
+    } else {
+        "driver-probe-create.img"
+    };
+    let path = std::path::Path::new(&output).join(name);
     let mut image = std::fs::File::create_new(path).unwrap();
     image.write_all(&device.bytes()).unwrap();
     image.sync_all().unwrap();
-    println!("WinFsp copy probe: inode {} generation {}, repeated create and foreign file handle performed zero device I/O, finish released its context", file.inode().ino, attr.generation);
+    if reopen {
+        println!("WinFsp copy probe reopen: inode {} generation {}, case variant and stored name matched, unrelated names and foreign handles refused with zero writes or flushes", file.inode().ino, attr.generation);
+    } else {
+        println!("WinFsp copy probe: inode {} generation {}, repeated create and foreign file handle performed zero device I/O, finish released its context", file.inode().ino, attr.generation);
+    }
 }
 
 #[test]

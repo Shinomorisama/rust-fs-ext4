@@ -704,6 +704,18 @@ fn main() {
         Some("--checked-create") => return compare_checked_create(&dir, "checked"),
         Some("--callback-create") => return compare_checked_create(&dir, "callback"),
         Some("--probe-create") => return compare_checked_create(&dir, "probe"),
+        Some("--probe-reopen") => {
+            compare_released_file(
+                &dir,
+                "driver-probe-reopen",
+                "empty",
+                "empty",
+                "probe-reopen",
+                0,
+            );
+            println!("Linux verifies one empty file after the private probe reopen and release");
+            return;
+        }
         Some("--callback-grow") => {
             compare_released_file(
                 &dir,

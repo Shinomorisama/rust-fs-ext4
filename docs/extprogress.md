@@ -12,14 +12,14 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · prove a case-variant reopen returns the same probe file handle.**
-Verify the exact-source [probe create result](#the-probe-build-returns-one-session-bound-create-handle)
-from the focused Linux workflow. Use the same disposable fixture to
-reopen the created destination by its case variant under the admitted
-parent. Return a handle and attributes for the same inode and generation.
-Check that unrelated names and a file from another session are refused
-without device writes. Keep public casefold write refusal. Stop after this
-one reopen check and clean release.
+**Next `do next` · prove the reopened probe handle can resize its file sparsely.**
+Verify the exact-source [probe reopen result](#the-probe-reopens-its-created-file-by-case-variant)
+from the focused Linux workflow. Reuse the checked sparse resize on the
+session-bound handle returned by reopen. Require that a foreign handle
+refuse before device writes or flushes. Grow the empty file to 5,123 bytes
+and compare the released image with the Linux sparse reference, including
+the inode, generation, zero-filled contents and zero allocated data
+blocks. Keep public casefold write refusal. Stop after this one resize.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -46,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The complete private callback copy passed clean release and failed-flush recovery in Linux. The probe build now returns the one session-bound file and verified attributes from create. Exact-source comparison is pending at push. Writable WinFsp and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The complete private callback copy passed clean release and failed-flush recovery in Linux. The opt-in probe create passed. The reopen test uses the same inode and generation after dropping the create handle. Exact-source comparison is pending at push. Writable WinFsp and hardware remain open. |
 
 ## Route to a working card
 
@@ -175,6 +175,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The probe reopens its created file by case variant
+
+The session records the created inode and generation independently of
+the handle returned by create. Reopen resolves a single name within the
+admitted parent and verifies the stored spelling, inode and live generation
+together under the operation guard. The new handle retains the same
+session identity and verified file attributes.
+
+The focused test drops the original create handle, then opens the case
+variant and stored name. It checks that both identify the original file
+and that unrelated names, a nested path and foreign handles refuse. These
+checks make zero writes or flushes. Finish releases the image and its
+callback context. Linux compares the released empty file with the same-run
+reference, including the original spelling, allocation, and all five
+checker passes. Exact-source comparison is pending at push. Local evidence
+is under `casefold-evidence/checked-recovery-admission/winfsp-probe-reopen/`.
+
 ### The probe build returns one session-bound create handle
 
 The opt-in `winfsp-copy-probe` Rust feature exposes an owned session for
@@ -192,9 +209,10 @@ the other session cause zero device calls. Finish consumes the session
 and releases its callback context even while the file handle is live.
 Linux checks the released image against the same-run reference, including
 alias-first lookup, stored name, one inode allocation, no new data blocks
-and all five checker passes. The exact-source comparison is pending at
-push. A Windows adapter build and mount remain pending. Local evidence
+and all five checker passes. The exact-source comparison passed for
+`681c9e3`. A Windows adapter build and mount remain pending. Local evidence
 is under `casefold-evidence/checked-recovery-admission/winfsp-probe-create/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50719604540) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50719604540/artifacts/17404241358)
 
 ### The Windows copy needs a session and a bound file handle
 

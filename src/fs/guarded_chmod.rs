@@ -135,7 +135,7 @@ impl<T> Drop for StrictCallbackSession<T> {
 pub struct WinFspCopyProbe<T> {
     session: StrictCallbackSession<T>,
     identity: Arc<()>,
-    created: bool,
+    created: Option<InodeRef>,
 }
 
 /// File identity bound to a probe session. It can outlive that session.
@@ -154,6 +154,8 @@ impl WinFspProbeFile {
 
 #[cfg(feature = "winfsp-copy-probe")]
 impl<T: Send + Sync> WinFspCopyProbe<T> {
+    const DESTINATION: &[u8] = b"Copy-Probe.bin";
+
     /// Open the fixed probe parent using callbacks backed by the owned context.
     ///
     /// # Safety
@@ -164,27 +166,46 @@ impl<T: Send + Sync> WinFspCopyProbe<T> {
         Ok(Self {
             session: unsafe { StrictCallbackSession::mount(context, cfg, b"/fold_small") }?,
             identity: Arc::new(()),
-            created: false,
+            created: None,
         })
     }
 
     /// Create the one probe destination and return its verified attributes.
     pub fn create(&mut self) -> Result<(WinFspProbeFile, Inode)> {
-        if self.created {
+        if self.created.is_some() {
             return Err(Error::AlreadyExists);
         }
-        let (file, attr) = self.session.create_with_attr(b"Copy-Probe.bin", 0o644)?;
-        let file = WinFspProbeFile {
+        let (file, attr) = self.session.create_with_attr(Self::DESTINATION, 0o644)?;
+        let inode = file.identity;
+        self.created = Some(inode);
+        Ok((self.file_handle(inode), attr))
+    }
+
+    /// Resolve one name in the probe parent and reopen the file created here.
+    pub fn reopen(&self, name: &[u8]) -> Result<(WinFspProbeFile, Inode)> {
+        let _context = self.session.fs.chmod_operation()?;
+        let inode = self.created.ok_or(Error::NotFound)?;
+        let entry = self.session.fs.lookup_entry_at(self.session.parent, name)?;
+        if entry.name != Self::DESTINATION {
+            return Err(Error::NotFound);
+        }
+        if entry.inode != inode.ino {
+            return Err(Error::Stale);
+        }
+        let attr = self.session.fs.stat_ino(inode)?;
+        Ok((self.file_handle(inode), attr))
+    }
+
+    fn file_handle(&self, inode: InodeRef) -> WinFspProbeFile {
+        WinFspProbeFile {
             session: self.identity.clone(),
-            inode: file.identity,
-        };
-        self.created = true;
-        Ok((file, attr))
+            inode,
+        }
     }
 
     /// Read attributes only for a file created by this session.
     pub fn stat(&self, file: &WinFspProbeFile) -> Result<Inode> {
-        if !Arc::ptr_eq(&self.identity, &file.session) {
+        if !Arc::ptr_eq(&self.identity, &file.session) || self.created != Some(file.inode) {
             return Err(Error::Stale);
         }
         let _context = self.session.fs.chmod_operation()?;
