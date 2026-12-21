@@ -898,13 +898,18 @@ fn strict_copy_callback_session_sets_the_bound_file_mtime() {
 
 #[test]
 fn strict_copy_callback_session_flushes_and_releases_the_copy() {
-    strict_copy_callback_copy(CallbackCopyStep::FlushAndRelease);
+    strict_copy_callback_copy(CallbackCopyStep::FlushAndRelease { fail_flush: false });
+}
+
+#[test]
+fn strict_copy_callback_session_keeps_recovery_after_failed_flush() {
+    strict_copy_callback_copy(CallbackCopyStep::FlushAndRelease { fail_flush: true });
 }
 
 enum CallbackCopyStep {
     Write,
     ModificationTime,
-    FlushAndRelease,
+    FlushAndRelease { fail_flush: bool },
 }
 
 fn strict_copy_callback_copy(step: CallbackCopyStep) {
@@ -1000,7 +1005,8 @@ fn strict_copy_callback_copy(step: CallbackCopyStep) {
         None
     };
     let recover = features::Incompat::RECOVER.bits();
-    let before_flush = if matches!(step, CallbackCopyStep::FlushAndRelease) {
+    let failed_flush = matches!(step, CallbackCopyStep::FlushAndRelease { fail_flush: true });
+    let before_flush = if let CallbackCopyStep::FlushAndRelease { fail_flush } = step {
         let journal = read_checked_recovery_superblock(&mounted.fs)
             .unwrap()
             .unwrap();
@@ -1011,7 +1017,16 @@ fn strict_copy_callback_copy(step: CallbackCopyStep) {
         let bytes = device.bytes();
         let counts = device.counts();
 
-        mounted.flush().unwrap();
+        if fail_flush {
+            device.fail_flush.store(counts[2] + 1, Ordering::SeqCst);
+            assert!(matches!(
+                mounted.flush(),
+                Err(Error::Io(error)) if error.to_string() == "flush callback returned 1"
+            ));
+            assert!(mounted.fs.operation_failed.load(Ordering::SeqCst));
+        } else {
+            mounted.flush().unwrap();
+        }
         assert_eq!(device.counts()[1..3], [counts[1], counts[2] + 1]);
         assert!(device.bytes() == bytes);
         let flushed = read_checked_recovery_superblock(&mounted.fs)
@@ -1026,23 +1041,34 @@ fn strict_copy_callback_copy(step: CallbackCopyStep) {
         None
     };
     let before_finish = device.counts();
-    mounted.finish().unwrap();
-    assert_eq!(
-        device.counts()[1..3],
-        [before_finish[1] + 2, before_finish[2] + 3]
-    );
+    let finish = mounted.finish();
+    if failed_flush {
+        assert!(matches!(finish, Err(Error::ReadOnly)));
+        assert_eq!(device.counts(), before_finish);
+    } else {
+        finish.unwrap();
+        assert_eq!(
+            device.counts()[1..3],
+            [before_finish[1] + 2, before_finish[2] + 3]
+        );
+    }
     assert_eq!(Arc::strong_count(&device), 1);
     let released = device.bytes();
 
     device.writable.store(false, Ordering::SeqCst);
     let cold = Filesystem::mount_lazy(device.clone()).unwrap();
-    assert!(cold.sb.is_clean());
-    assert_eq!(cold.sb.feature_incompat & recover, 0);
+    assert_eq!(cold.sb.is_clean(), !failed_flush);
+    assert_eq!(cold.sb.feature_incompat & recover != 0, failed_flush);
     if let Some((bytes, sequence)) = before_flush {
-        assert!(released[..1024] == bytes[..1024] && released[2048..] == bytes[2048..]);
         let journal = read_checked_recovery_superblock(&cold).unwrap().unwrap();
         assert_eq!((journal.sequence, journal.start), (sequence, 0));
-        println!("Strict callback flush and release: inode {} generation {generation}, journal sequence {sequence}, cursor 0, explicit flush made zero writes and one flush, clean finish changed only the superblock", child.ino);
+        if failed_flush {
+            assert!(released == bytes);
+            println!("Strict callback flush failure: inode {} generation {generation}, journal sequence {sequence}, cursor 0, callback error propagated, finish refused with zero cleanup writes or flushes, recovery marker retained", child.ino);
+        } else {
+            assert!(released[..1024] == bytes[..1024] && released[2048..] == bytes[2048..]);
+            println!("Strict callback flush and release: inode {} generation {generation}, journal sequence {sequence}, cursor 0, explicit flush made zero writes and one flush, clean finish changed only the superblock", child.ino);
+        }
     }
     let parent = cold.lookup_path_bytes(b"/fold_small").unwrap();
     let alias = cold.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
@@ -1065,11 +1091,15 @@ fn strict_copy_callback_copy(step: CallbackCopyStep) {
             (before.atime, before.atime_nsec, before.block)
         );
         let atime_ns = i128::from(before.atime) * 1_000_000_000 + i128::from(before.atime_nsec);
-        let name = if matches!(step, CallbackCopyStep::FlushAndRelease) {
-            "driver-callback-flushed"
-        } else {
-            println!("Strict callback mtime: inode {} generation {generation}, mtime {seconds}.{nanos:09}, atime and payload preserved, stale and wildcard refused with zero writes and flushes", child.ino);
-            "driver-callback-timestamp"
+        let name = match step {
+            CallbackCopyStep::FlushAndRelease { fail_flush: true } => {
+                "driver-callback-flush-failed"
+            }
+            CallbackCopyStep::FlushAndRelease { fail_flush: false } => "driver-callback-flushed",
+            _ => {
+                println!("Strict callback mtime: inode {} generation {generation}, mtime {seconds}.{nanos:09}, atime and payload preserved, stale and wildcard refused with zero writes and flushes", child.ino);
+                "driver-callback-timestamp"
+            }
         };
         std::fs::write(
             output.join(format!("{name}-before.json")),

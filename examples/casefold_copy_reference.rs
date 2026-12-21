@@ -328,6 +328,7 @@ enum ContentRecovery {
     Published,
     FailedCheckedWrite,
     FailedCheckedCheckpoint,
+    FailedCallbackFlush,
 }
 
 #[cfg(unix)]
@@ -357,6 +358,12 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
             "linux-copy-content",
             "Linux recovers the full payload after the first checked checkpoint write fails",
         ),
+        ContentRecovery::FailedCallbackFlush => (
+            "callback-flush-failed",
+            "callback-flush",
+            "linux-copy-timestamp",
+            "Linux recovers all 5123 committed bytes and timestamps after the failed private callback flush",
+        ),
     };
     let interrupted = dir.join(format!("driver-{boundary}.img"));
     let recovered = dir.join(format!("recovered-{phase}.img"));
@@ -369,10 +376,27 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
     );
     fs::write(recovered, &before).unwrap();
 
-    let guest = content_guest(phase);
+    let timestamp = matches!(recovery, ContentRecovery::FailedCallbackFlush);
+    let guest = content_guest(if timestamp { "copy-timestamp" } else { phase });
+    let replay_guest = if timestamp {
+        assert!(!dirty.is_clean());
+        fs::copy(
+            dir.join(format!("driver-{boundary}-before.json")),
+            dir.join(format!("recovered-{phase}-before.json")),
+        )
+        .unwrap();
+        // Reading during the writable recovery mount must preserve atime.
+        format!("mount -o remount,noatime \"$MNT\"\n{guest}")
+    } else {
+        guest.clone()
+    };
     let replay_report = format!("replay-{phase}");
     let cold_report = format!("cold-{phase}");
-    save(dir, &replay_report, guest_kernel_write(recovered, &guest));
+    save(
+        dir,
+        &replay_report,
+        guest_kernel_write(recovered, &replay_guest),
+    );
     let finished = fs::read(recovered).unwrap();
     save(dir, &cold_report, guest_kernel_read(recovered, &guest));
     let expected = fs::read(dir.join(format!("{reference}.json"))).unwrap();
@@ -390,9 +414,9 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
     let reference = Superblock::parse(reference_image[1024..2048].to_vec()).unwrap();
     // Linux clears RECOVER on this image and preserves the state left by the failed mount.
     let expected_state = match recovery {
-        ContentRecovery::FailedCheckedWrite | ContentRecovery::FailedCheckedCheckpoint => {
-            dirty.state
-        }
+        ContentRecovery::FailedCheckedWrite
+        | ContentRecovery::FailedCheckedCheckpoint
+        | ContentRecovery::FailedCallbackFlush => dirty.state,
         _ => fs_ext4::superblock::EXT4_VALID_FS,
     };
     let (blocks, inodes, group_blocks, group_inodes) = check_reference_image_with_state(
@@ -408,15 +432,26 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
     assert_eq!((u64::from(group_blocks), group_inodes), (blocks, inodes));
     assert!(fs::read(recovered).unwrap() == finished);
     assert!(fs::read(&interrupted).unwrap() == before);
-    fs::write(
-        dir.join(format!("{boundary}-content.sha256")),
-        format!(
-            "{}  driver-{boundary}.img\n{}  recovered-{phase}.img\n",
-            sha256_hex(&before),
-            sha256_hex(&finished)
-        ),
-    )
-    .unwrap();
+    let mut hashes = format!(
+        "{}  driver-{boundary}.img\n{}  recovered-{phase}.img\n",
+        sha256_hex(&before),
+        sha256_hex(&finished)
+    );
+    if timestamp {
+        use std::fmt::Write as _;
+        for report in [
+            format!("driver-{boundary}-before.json"),
+            format!("recovered-{phase}-before.json"),
+        ] {
+            writeln!(
+                hashes,
+                "{}  {report}",
+                sha256_hex(&fs::read(dir.join(&report)).unwrap())
+            )
+            .unwrap();
+        }
+    }
+    fs::write(dir.join(format!("{boundary}-content.sha256")), hashes).unwrap();
     println!("{verdict}");
 }
 
@@ -659,6 +694,9 @@ fn main() {
         }
         Some("--recover-failed-checked-checkpoint") => {
             return recover_driver_content(&dir, ContentRecovery::FailedCheckedCheckpoint)
+        }
+        Some("--recover-failed-callback-flush") => {
+            return recover_driver_content(&dir, ContentRecovery::FailedCallbackFlush)
         }
         Some("--sparse-grow") => return compare_copy_step(&dir, CopyComparison::SparseGrow),
         Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),
