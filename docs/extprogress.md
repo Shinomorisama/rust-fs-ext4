@@ -188,7 +188,9 @@ and clears the recovery marker.
 The focused Linux workflow compares the released image with the timestamped
 reference, including the stored spelling, allocation, access and modification
 times, all 5,123 bytes and five filesystem checker passes. Exact-source
-comparison is pending at push. Writable Windows integration and hardware
+comparison is pending at the corrected push. The first run stopped when
+Cargo rejected the added test command's missing argument separator.
+Writable Windows integration and hardware
 validation remain open. Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-probe-flush/`.
 
