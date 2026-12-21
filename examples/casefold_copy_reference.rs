@@ -742,6 +742,20 @@ fn main() {
             return;
         }
         Some("--copy-content") => return compare_copy_step(&dir, CopyComparison::CreateGrowWrite),
+        Some("--probe-write") => {
+            compare_released_file(
+                &dir,
+                "driver-probe-written",
+                "full-content",
+                "linux-copy-content",
+                "probe-write",
+                2,
+            );
+            println!(
+                "Linux verifies all 5123 bytes and two data blocks after the private probe write"
+            );
+            return;
+        }
         Some("--callback-write") => {
             compare_released_file(
                 &dir,

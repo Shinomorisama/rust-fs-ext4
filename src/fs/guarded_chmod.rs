@@ -205,26 +205,31 @@ impl<T: Send + Sync> WinFspCopyProbe<T> {
 
     /// Read attributes only for a file created by this session.
     pub fn stat(&self, file: &WinFspProbeFile) -> Result<Inode> {
-        let inode = self.bound_inode(file)?;
+        let bound = self.bound_file(file)?;
         let _context = self.session.fs.chmod_operation()?;
-        self.session.fs.stat_ino(inode)
+        self.session.fs.stat_ino(bound.identity)
     }
 
     /// Grow the empty file through its session-bound handle, leaving a hole.
     pub fn resize_empty(&self, file: &WinFspProbeFile, size: u64) -> Result<Inode> {
-        let inode = self.bound_inode(file)?;
-        let bound = StrictCopyFile {
-            fs: &self.session.fs,
-            identity: inode,
-        };
-        bound.resize_empty(inode, size)
+        let bound = self.bound_file(file)?;
+        bound.resize_empty(bound.identity, size)
     }
 
-    fn bound_inode(&self, file: &WinFspProbeFile) -> Result<InodeRef> {
+    /// Fill the reopened sparse file from offset zero and verify its attributes.
+    pub fn write_sparse(&self, file: &WinFspProbeFile, data: &[u8]) -> Result<Inode> {
+        let bound = self.bound_file(file)?;
+        bound.write_sparse(bound.identity, data)
+    }
+
+    fn bound_file(&self, file: &WinFspProbeFile) -> Result<StrictCopyFile<'_>> {
         if !Arc::ptr_eq(&self.identity, &file.session) || self.created != Some(file.inode) {
             return Err(Error::Stale);
         }
-        Ok(file.inode)
+        Ok(StrictCopyFile {
+            fs: &self.session.fs,
+            identity: file.inode,
+        })
     }
 
     /// Consume the session and release the backing image.
@@ -325,7 +330,7 @@ impl StrictCopyFile<'_> {
     }
 
     /// Fill both blocks of the sparse file in a single checked transaction.
-    fn write_sparse(&self, target: InodeRef, data: &[u8]) -> Result<()> {
+    fn write_sparse(&self, target: InodeRef, data: &[u8]) -> Result<Inode> {
         let mut context = self.fs.chmod_operation()?;
         if target != self.identity {
             return Err(Error::Stale);
@@ -364,7 +369,7 @@ impl StrictCopyFile<'_> {
             {
                 return Err(Error::Corrupt("strict copy write readback"));
             }
-            Ok(())
+            Ok(after)
         })
     }
 

@@ -12,14 +12,14 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · write the payload through the reopened probe handle.**
-Verify the exact-source [probe resize result](#the-reopened-probe-file-grows-without-allocating-data-blocks)
-from the focused Linux workflow. Reuse the checked two-block payload
-write on the session-bound handle after reopen and sparse resize. Require
-that a foreign handle refuse before device writes or flushes. Write the
-5,123 reference bytes at offset zero and compare the released image with
-Linux, including the inode, generation, exact payload and two allocated
-data blocks. Keep public casefold write refusal. Stop after this one write.
+**Next `do next` · set modification time through the reopened probe handle.**
+Verify the exact-source [probe write result](#the-reopened-probe-file-retains-the-written-payload)
+from the focused Linux workflow. Reuse the checked timestamp update on
+the session-bound handle after the 5,123-byte write. Require that a
+foreign handle refuse before device writes or flushes. Compare the
+released image with Linux for the precise modification time, preserved
+access time, file identity, bytes and allocation. Keep public casefold
+write refusal. Stop after this one timestamp update.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -46,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The complete private callback copy passed clean release and failed-flush recovery in Linux. Probe create and reopen passed. The probe now reuses checked sparse resize on the reopened handle. Exact-source comparison is pending at push. Writable WinFsp and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The complete private callback copy passed clean release and failed-flush recovery in Linux. Probe create, reopen and sparse resize passed. The probe now reuses the checked write on the reopened file. Exact-source comparison is pending at push. Writable WinFsp and hardware remain open. |
 
 ## Route to a working card
 
@@ -175,6 +175,20 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The reopened probe file retains the written payload
+
+The opt-in probe checks the session identity before device access and
+reuses the guarded two-block write at offset zero. The write commits and
+verifies the payload and returns verified attributes. A foreign handle
+refuses with zero calls on either image's device. The probe keeps the
+created inode and generation across reopen, resize and write.
+
+The focused comparison checks the released file in Linux by its case
+variant. It compares all 5,123 reference bytes, the original stored name,
+two allocated data blocks, and all five checker passes. Exact-source
+comparison is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-probe-write/`.
+
 ### The reopened probe file grows without allocating data blocks
 
 The opt-in probe rejects a foreign handle before device access and routes
@@ -188,9 +202,15 @@ grows the file to 5,123 bytes. A resize through either session using the
 other session's handle makes zero device calls. After clean release,
 Linux reads 5,123 zero bytes and verifies the stored spelling, original
 inode, unchanged free block count and all five checker passes. The
-exact-source comparison is pending at push. A Windows adapter build and
+exact-source comparison and full CI passed for `a802d78`. A Windows adapter build and
 mount remain pending. Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-probe-resize/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50722442596) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50722442596/artifacts/17404939460) · [Full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50722442585)
+
+The Stage 0 full-root link job for this source stopped during VM setup
+because the harness could not confirm provisioning shutdown. Its retained
+log shows the test stopped before the filesystem assertions. The failed
+job was queued for retry. [Stage 0 run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50722442583) · [Retained log](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50722442583/artifacts/17405269833)
 
 ### The probe reopens its created file by case variant
 

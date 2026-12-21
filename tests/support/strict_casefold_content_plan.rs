@@ -675,10 +675,17 @@ fn winfsp_copy_probe_grows_the_reopened_file() {
 }
 
 #[cfg(feature = "winfsp-copy-probe")]
+#[test]
+fn winfsp_copy_probe_writes_the_reopened_file() {
+    winfsp_copy_probe_check(WinFspProbeStep::Write);
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
 enum WinFspProbeStep {
     Create,
     Reopen,
     Resize,
+    Write,
 }
 
 #[cfg(feature = "winfsp-copy-probe")]
@@ -755,7 +762,7 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
     assert!(matches!(session.create(), Err(Error::AlreadyExists)));
     assert!(matches!(session.stat(&other_file), Err(Error::Stale)));
     assert!(matches!(other.stat(&file), Err(Error::Stale)));
-    let size = if matches!(step, WinFspProbeStep::Resize) {
+    let size = if matches!(step, WinFspProbeStep::Resize | WinFspProbeStep::Write) {
         assert!(matches!(
             session.resize_empty(&other_file, 5123),
             Err(Error::Stale)
@@ -775,6 +782,32 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
             (attr.generation, attr.mode, attr.block)
         );
     }
+    let (expected, sectors) = if matches!(step, WinFspProbeStep::Write) {
+        let payload: Vec<_> = (0..size).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+        let before = device.counts();
+        assert!(matches!(
+            session.write_sparse(&other_file, &payload),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            other.write_sparse(&file, &payload),
+            Err(Error::Stale)
+        ));
+        assert_eq!(device.counts(), before);
+        assert_eq!(other_device.counts(), other_before);
+        let written = session.write_sparse(&file, &payload).unwrap();
+        assert_eq!(
+            (written.size, written.blocks, written.links_count),
+            (size, 16, 1)
+        );
+        assert_eq!(
+            (written.generation, written.mode),
+            (attr.generation, attr.mode)
+        );
+        (payload, 16)
+    } else {
+        (vec![0; size as usize], 0)
+    };
 
     session.finish().unwrap();
     assert_eq!(Arc::strong_count(&device), 1);
@@ -799,7 +832,7 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
     let released = cold.stat_ino(file.inode()).unwrap();
     assert_eq!(
         (released.generation, released.size, released.blocks),
-        (attr.generation, size, 0)
+        (attr.generation, size, sectors)
     );
     if size != 0 {
         let mut payload = vec![0xff; size as usize];
@@ -807,13 +840,14 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
             cold.read_ino(file.inode(), 0, &mut payload).unwrap(),
             payload.len()
         );
-        assert!(payload.iter().all(|&byte| byte == 0));
+        assert_eq!(payload, expected);
     }
 
     let name = match step {
         WinFspProbeStep::Create => "driver-probe-create.img",
         WinFspProbeStep::Reopen => "driver-probe-reopen.img",
         WinFspProbeStep::Resize => "driver-probe-grown.img",
+        WinFspProbeStep::Write => "driver-probe-written.img",
     };
     let path = std::path::Path::new(&output).join(name);
     let mut image = std::fs::File::create_new(path).unwrap();
@@ -823,6 +857,7 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         WinFspProbeStep::Create => println!("WinFsp copy probe: inode {} generation {}, repeated create and foreign file handle performed zero device I/O, finish released its context", file.inode().ino, attr.generation),
         WinFspProbeStep::Reopen => println!("WinFsp copy probe reopen: inode {} generation {}, case variant and stored name matched, unrelated names and foreign handles refused with zero writes or flushes", file.inode().ino, attr.generation),
         WinFspProbeStep::Resize => println!("WinFsp copy probe resize: reopened inode {} generation {}, size {size}, zero data blocks, foreign resize refused with zero device I/O", file.inode().ino, attr.generation),
+        WinFspProbeStep::Write => println!("WinFsp copy probe write: reopened inode {} generation {}, {size} bytes in two data blocks, foreign write refused with zero device I/O", file.inode().ino, attr.generation),
     }
 }
 
