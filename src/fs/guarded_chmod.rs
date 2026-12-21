@@ -222,6 +222,12 @@ impl<T: Send + Sync> WinFspCopyProbe<T> {
         bound.write_sparse(bound.identity, data)
     }
 
+    /// Set the file's modification time and return its verified attributes.
+    pub fn set_mtime(&self, file: &WinFspProbeFile, seconds: i64, nanos: u32) -> Result<Inode> {
+        let bound = self.bound_file(file)?;
+        bound.set_mtime(bound.identity, seconds, nanos)
+    }
+
     fn bound_file(&self, file: &WinFspProbeFile) -> Result<StrictCopyFile<'_>> {
         if !Arc::ptr_eq(&self.identity, &file.session) || self.created != Some(file.inode) {
             return Err(Error::Stale);
@@ -248,7 +254,7 @@ struct StrictCopyFile<'a> {
 
 #[allow(dead_code)]
 impl StrictCopyFile<'_> {
-    fn set_mtime(&self, target: InodeRef, seconds: i64, nanos: u32) -> Result<()> {
+    fn set_mtime(&self, target: InodeRef, seconds: i64, nanos: u32) -> Result<Inode> {
         let mut context = self.fs.chmod_operation()?;
         if target != self.identity {
             return Err(Error::Stale);
@@ -286,11 +292,11 @@ impl StrictCopyFile<'_> {
         self.fs
             .commit_metadata_in(&mut context, target.ino, &updated)?;
         context.verify_committed(|| {
-            let (_, raw) = self.fs.live_inode(target)?;
+            let (attr, raw) = self.fs.live_inode(target)?;
             if raw != updated {
                 return Err(Error::Corrupt("strict copy modification time readback"));
             }
-            Ok(())
+            Ok(attr)
         })
     }
 

@@ -681,11 +681,18 @@ fn winfsp_copy_probe_writes_the_reopened_file() {
 }
 
 #[cfg(feature = "winfsp-copy-probe")]
+#[test]
+fn winfsp_copy_probe_sets_the_reopened_file_mtime() {
+    winfsp_copy_probe_check(WinFspProbeStep::ModificationTime);
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
 enum WinFspProbeStep {
     Create,
     Reopen,
     Resize,
     Write,
+    ModificationTime,
 }
 
 #[cfg(feature = "winfsp-copy-probe")]
@@ -762,7 +769,10 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
     assert!(matches!(session.create(), Err(Error::AlreadyExists)));
     assert!(matches!(session.stat(&other_file), Err(Error::Stale)));
     assert!(matches!(other.stat(&file), Err(Error::Stale)));
-    let size = if matches!(step, WinFspProbeStep::Resize | WinFspProbeStep::Write) {
+    let size = if matches!(
+        step,
+        WinFspProbeStep::Resize | WinFspProbeStep::Write | WinFspProbeStep::ModificationTime
+    ) {
         assert!(matches!(
             session.resize_empty(&other_file, 5123),
             Err(Error::Stale)
@@ -782,7 +792,10 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
             (attr.generation, attr.mode, attr.block)
         );
     }
-    let (expected, sectors) = if matches!(step, WinFspProbeStep::Write) {
+    let (expected, sectors) = if matches!(
+        step,
+        WinFspProbeStep::Write | WinFspProbeStep::ModificationTime
+    ) {
         let payload: Vec<_> = (0..size).map(|i| ((i * 29 + 7) % 256) as u8).collect();
         let before = device.counts();
         assert!(matches!(
@@ -807,6 +820,41 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         (payload, 16)
     } else {
         (vec![0; size as usize], 0)
+    };
+
+    let before_mtime = if matches!(step, WinFspProbeStep::ModificationTime) {
+        let (seconds, nanos) = STRICT_COPY_MTIME;
+        let attr = session.stat(&file).unwrap();
+        assert_ne!((attr.mtime, attr.mtime_nsec), STRICT_COPY_MTIME);
+        let counts = device.counts();
+        assert!(matches!(
+            session.set_mtime(&other_file, seconds, nanos),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            other.set_mtime(&file, seconds, nanos),
+            Err(Error::Stale)
+        ));
+        assert_eq!(device.counts(), counts);
+        assert_eq!(other_device.counts(), other_before);
+        let updated = session.set_mtime(&file, seconds, nanos).unwrap();
+        assert_eq!((updated.mtime, updated.mtime_nsec), STRICT_COPY_MTIME);
+        assert_eq!(
+            (updated.atime, updated.atime_nsec),
+            (attr.atime, attr.atime_nsec)
+        );
+        assert_eq!(
+            (
+                updated.generation,
+                updated.size,
+                updated.blocks,
+                updated.block
+            ),
+            (attr.generation, attr.size, attr.blocks, attr.block)
+        );
+        Some(attr)
+    } else {
+        None
     };
 
     session.finish().unwrap();
@@ -842,14 +890,29 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         );
         assert_eq!(payload, expected);
     }
+    let output = std::path::Path::new(&output);
+    if let Some(before) = before_mtime {
+        assert_eq!((released.mtime, released.mtime_nsec), STRICT_COPY_MTIME);
+        assert_eq!(
+            (released.atime, released.atime_nsec, released.block),
+            (before.atime, before.atime_nsec, before.block)
+        );
+        let atime_ns = i128::from(before.atime) * 1_000_000_000 + i128::from(before.atime_nsec);
+        std::fs::write(
+            output.join("driver-probe-timestamp-before.json"),
+            format!("{{\"atime_ns\":{atime_ns}}}\n"),
+        )
+        .unwrap();
+    }
 
     let name = match step {
         WinFspProbeStep::Create => "driver-probe-create.img",
         WinFspProbeStep::Reopen => "driver-probe-reopen.img",
         WinFspProbeStep::Resize => "driver-probe-grown.img",
         WinFspProbeStep::Write => "driver-probe-written.img",
+        WinFspProbeStep::ModificationTime => "driver-probe-timestamp.img",
     };
-    let path = std::path::Path::new(&output).join(name);
+    let path = output.join(name);
     let mut image = std::fs::File::create_new(path).unwrap();
     image.write_all(&device.bytes()).unwrap();
     image.sync_all().unwrap();
@@ -858,6 +921,10 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         WinFspProbeStep::Reopen => println!("WinFsp copy probe reopen: inode {} generation {}, case variant and stored name matched, unrelated names and foreign handles refused with zero writes or flushes", file.inode().ino, attr.generation),
         WinFspProbeStep::Resize => println!("WinFsp copy probe resize: reopened inode {} generation {}, size {size}, zero data blocks, foreign resize refused with zero device I/O", file.inode().ino, attr.generation),
         WinFspProbeStep::Write => println!("WinFsp copy probe write: reopened inode {} generation {}, {size} bytes in two data blocks, foreign write refused with zero device I/O", file.inode().ino, attr.generation),
+        WinFspProbeStep::ModificationTime => {
+            let (seconds, nanos) = STRICT_COPY_MTIME;
+            println!("WinFsp copy probe mtime: reopened inode {} generation {}, mtime {seconds}.{nanos:09}, access time and payload preserved, foreign update refused with zero device I/O", file.inode().ino, attr.generation);
+        }
     }
 }
 
