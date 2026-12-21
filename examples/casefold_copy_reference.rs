@@ -729,6 +729,18 @@ fn main() {
             return;
         }
         Some("--create-grow") => return compare_copy_step(&dir, CopyComparison::CreateGrow),
+        Some("--probe-grow") => {
+            compare_released_file(
+                &dir,
+                "driver-probe-grown",
+                "grown",
+                "linux-create-grown",
+                "probe-grow",
+                0,
+            );
+            println!("Linux verifies 5123 zero bytes after the private probe resize and release");
+            return;
+        }
         Some("--copy-content") => return compare_copy_step(&dir, CopyComparison::CreateGrowWrite),
         Some("--callback-write") => {
             compare_released_file(

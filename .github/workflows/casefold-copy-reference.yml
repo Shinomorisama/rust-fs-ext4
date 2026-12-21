@@ -139,6 +139,12 @@ jobs:
             grep -Fq "Private checked sparse resize:" tmp/strict-casefold-copy/create-grow-plan.log
             target/debug/examples/casefold_copy_reference --create-grow
             FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
+              cargo test --locked --features winfsp-copy-probe --lib fs::guarded_chmod::tests::create_calls::winfsp_copy_probe_grows_the_reopened_file -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/probe-grow-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/probe-grow-plan.log
+            grep -Fq "WinFsp copy probe resize:" tmp/strict-casefold-copy/probe-grow-plan.log
+            target/debug/examples/casefold_copy_reference --probe-grow
+            FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_copy_callback_session_grows_the_bound_file -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/callback-grow-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/callback-grow-plan.log
@@ -235,6 +241,7 @@ jobs:
             sha256sum -c probe-create.sha256
             sha256sum -c probe-reopen.sha256
             sha256sum -c create-grow.sha256
+            sha256sum -c probe-grow.sha256
             sha256sum -c callback-grow.sha256
             sha256sum -c copy-content.sha256
             sha256sum -c callback-write.sha256
@@ -270,6 +277,7 @@ jobs:
             grep -Fxq 'Linux verifies one empty file after the private probe create and release' session.log
             grep -Fxq 'Linux verifies one empty file after the private probe reopen and release' session.log
             grep -Fxq 'Linux and the checked driver agree on create followed by sparse resize in one session' session.log
+            grep -Fxq 'Linux verifies 5123 zero bytes after the private probe resize and release' session.log
             grep -Fxq 'Linux verifies 5123 zero bytes and zero allocated sectors after the private callback resize' session.log
             grep -Fxq 'Linux and the checked driver agree on the 5123-byte payload after create and resize in one session' session.log
             grep -Fxq 'Linux verifies all 5123 payload bytes and two data blocks after the private callback write' session.log

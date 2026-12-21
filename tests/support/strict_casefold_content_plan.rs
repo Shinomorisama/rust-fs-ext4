@@ -659,17 +659,30 @@ fn strict_copy_callback_config(
 #[cfg(feature = "winfsp-copy-probe")]
 #[test]
 fn winfsp_copy_probe_binds_one_created_file() {
-    winfsp_copy_probe_create(false);
+    winfsp_copy_probe_check(WinFspProbeStep::Create);
 }
 
 #[cfg(feature = "winfsp-copy-probe")]
 #[test]
 fn winfsp_copy_probe_reopens_the_bound_file() {
-    winfsp_copy_probe_create(true);
+    winfsp_copy_probe_check(WinFspProbeStep::Reopen);
 }
 
 #[cfg(feature = "winfsp-copy-probe")]
-fn winfsp_copy_probe_create(reopen: bool) {
+#[test]
+fn winfsp_copy_probe_grows_the_reopened_file() {
+    winfsp_copy_probe_check(WinFspProbeStep::Resize);
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
+enum WinFspProbeStep {
+    Create,
+    Reopen,
+    Resize,
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
+fn winfsp_copy_probe_check(step: WinFspProbeStep) {
     use crate::fs::WinFspCopyProbe;
     use std::io::Write;
 
@@ -704,7 +717,7 @@ fn winfsp_copy_probe_create(reopen: bool) {
     );
     assert_eq!(session.stat(&file).unwrap().generation, attr.generation);
 
-    let file = if reopen {
+    let file = if !matches!(step, WinFspProbeStep::Create) {
         let created = file.inode();
         drop(file);
         let before = device.counts();
@@ -742,8 +755,26 @@ fn winfsp_copy_probe_create(reopen: bool) {
     assert!(matches!(session.create(), Err(Error::AlreadyExists)));
     assert!(matches!(session.stat(&other_file), Err(Error::Stale)));
     assert!(matches!(other.stat(&file), Err(Error::Stale)));
+    let size = if matches!(step, WinFspProbeStep::Resize) {
+        assert!(matches!(
+            session.resize_empty(&other_file, 5123),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(other.resize_empty(&file, 5123), Err(Error::Stale)));
+        5123
+    } else {
+        0
+    };
     assert_eq!(device.counts(), before);
     assert_eq!(other_device.counts(), other_before);
+    if size != 0 {
+        let grown = session.resize_empty(&file, size).unwrap();
+        assert_eq!((grown.size, grown.blocks, grown.links_count), (size, 0, 1));
+        assert_eq!(
+            (grown.generation, grown.mode, grown.block),
+            (attr.generation, attr.mode, attr.block)
+        );
+    }
 
     session.finish().unwrap();
     assert_eq!(Arc::strong_count(&device), 1);
@@ -765,24 +796,33 @@ fn winfsp_copy_probe_create(reopen: bool) {
         (alias.inode, alias.name.as_slice()),
         (file.inode().ino, b"Copy-Probe.bin".as_slice())
     );
+    let released = cold.stat_ino(file.inode()).unwrap();
     assert_eq!(
-        cold.stat_ino(file.inode()).unwrap().generation,
-        attr.generation
+        (released.generation, released.size, released.blocks),
+        (attr.generation, size, 0)
     );
+    if size != 0 {
+        let mut payload = vec![0xff; size as usize];
+        assert_eq!(
+            cold.read_ino(file.inode(), 0, &mut payload).unwrap(),
+            payload.len()
+        );
+        assert!(payload.iter().all(|&byte| byte == 0));
+    }
 
-    let name = if reopen {
-        "driver-probe-reopen.img"
-    } else {
-        "driver-probe-create.img"
+    let name = match step {
+        WinFspProbeStep::Create => "driver-probe-create.img",
+        WinFspProbeStep::Reopen => "driver-probe-reopen.img",
+        WinFspProbeStep::Resize => "driver-probe-grown.img",
     };
     let path = std::path::Path::new(&output).join(name);
     let mut image = std::fs::File::create_new(path).unwrap();
     image.write_all(&device.bytes()).unwrap();
     image.sync_all().unwrap();
-    if reopen {
-        println!("WinFsp copy probe reopen: inode {} generation {}, case variant and stored name matched, unrelated names and foreign handles refused with zero writes or flushes", file.inode().ino, attr.generation);
-    } else {
-        println!("WinFsp copy probe: inode {} generation {}, repeated create and foreign file handle performed zero device I/O, finish released its context", file.inode().ino, attr.generation);
+    match step {
+        WinFspProbeStep::Create => println!("WinFsp copy probe: inode {} generation {}, repeated create and foreign file handle performed zero device I/O, finish released its context", file.inode().ino, attr.generation),
+        WinFspProbeStep::Reopen => println!("WinFsp copy probe reopen: inode {} generation {}, case variant and stored name matched, unrelated names and foreign handles refused with zero writes or flushes", file.inode().ino, attr.generation),
+        WinFspProbeStep::Resize => println!("WinFsp copy probe resize: reopened inode {} generation {}, size {size}, zero data blocks, foreign resize refused with zero device I/O", file.inode().ino, attr.generation),
     }
 }
 

@@ -205,11 +205,26 @@ impl<T: Send + Sync> WinFspCopyProbe<T> {
 
     /// Read attributes only for a file created by this session.
     pub fn stat(&self, file: &WinFspProbeFile) -> Result<Inode> {
+        let inode = self.bound_inode(file)?;
+        let _context = self.session.fs.chmod_operation()?;
+        self.session.fs.stat_ino(inode)
+    }
+
+    /// Grow the empty file through its session-bound handle, leaving a hole.
+    pub fn resize_empty(&self, file: &WinFspProbeFile, size: u64) -> Result<Inode> {
+        let inode = self.bound_inode(file)?;
+        let bound = StrictCopyFile {
+            fs: &self.session.fs,
+            identity: inode,
+        };
+        bound.resize_empty(inode, size)
+    }
+
+    fn bound_inode(&self, file: &WinFspProbeFile) -> Result<InodeRef> {
         if !Arc::ptr_eq(&self.identity, &file.session) || self.created != Some(file.inode) {
             return Err(Error::Stale);
         }
-        let _context = self.session.fs.chmod_operation()?;
-        self.session.fs.stat_ino(file.inode)
+        Ok(file.inode)
     }
 
     /// Consume the session and release the backing image.
@@ -274,7 +289,7 @@ impl StrictCopyFile<'_> {
         })
     }
 
-    fn resize_empty(&self, target: InodeRef, size: u64) -> Result<()> {
+    fn resize_empty(&self, target: InodeRef, size: u64) -> Result<Inode> {
         let mut context = self.fs.chmod_operation()?;
         if target != self.identity {
             return Err(Error::Stale);
@@ -305,7 +320,7 @@ impl StrictCopyFile<'_> {
             {
                 return Err(Error::Corrupt("strict copy resize readback"));
             }
-            Ok(())
+            Ok(after)
         })
     }
 
