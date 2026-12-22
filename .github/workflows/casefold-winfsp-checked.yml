@@ -27,17 +27,59 @@ permissions:
   actions: read
 
 jobs:
-  probe-syntax:
+  probe-fixture:
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CHORE_VERSION: "0.11.0"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: python3 -m py_compile tests/c_smoke/winfsp_checked.py
+      - run: scripts/ci-install-chore.sh
+      - run: chore siblings
+      - name: Verify pinned fixture dependencies
+        run: |
+          test "$(git -C ../rust-fs-core rev-parse HEAD)" = 9e900154a7dff2a6c8f136db31def33bed9f09cc
+          test "$(git -C ../fs-linux-test-harness rev-parse HEAD)" = 7e0a84291c76fe4c762143f6f6d5787cc11749e7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
+      - name: Generate the strict pre-create fixture
+        id: fixture
+        run: |
+          set -euo pipefail
+          evidence=tmp/winfsp-probe-fixture
+          mkdir -p "$evidence" tmp/strict-casefold-copy
+          cargo build --locked --example casefold_copy_reference
+          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" --content-reference \
+            2>&1 | tee "$evidence/prepare.log"
+          cp tmp/strict-casefold-copy/fixture.img "$evidence/fixture.img"
+          git rev-parse HEAD > "$evidence/source-commit.txt"
+          git -C ../fs-linux-test-harness rev-parse HEAD > "$evidence/harness-commit.txt"
+          cp test-disks/casefold-oracle-profile.json "$evidence/oracle-profile.json"
+          (cd "$evidence" && sha256sum fixture.img > fixture.sha256)
+      - name: Verify fixture VM shutdown
+        if: always() && steps.fixture.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          status=0
+          chore vm:status > tmp/winfsp-probe-fixture/vm-status.log 2>&1 || status=$?
+          test "$status" -eq 1
+          grep -Fxq 'vm: rust-fs-ext4 is not running (stopped)' tmp/winfsp-probe-fixture/vm-status.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winfsp-copy-probe-fixture
+          path: tmp/winfsp-probe-fixture/
+          if-no-files-found: error
+          retention-days: 30
 
   checked-image:
-    if: github.ref == 'refs/heads/casefold-rw'
+    needs: probe-fixture
+    if: ${{ !cancelled() && github.ref == 'refs/heads/casefold-rw' && (github.event_name == 'workflow_dispatch' || needs.probe-fixture.result == 'success') }}
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -147,7 +189,7 @@ jobs:
 
           cp ../../probe-source/tests/c_smoke/winfsp_probe_link.rs src/winfsp_probe_link.rs
           test "$(grep -c '^fn main() -> Result<()> {' src/main.rs)" -eq 1
-          sed -i '/^fn main() -> Result<()> {/a\    winfsp_probe_link::check_signatures();' src/main.rs
+          sed -i '/^fn main() -> Result<()> {/a\    winfsp_probe_link::check_signatures();\n    if winfsp_probe_link::run_if_requested()? { return Ok(()); }' src/main.rs
           printf '\nmod winfsp_probe_link;\n' >> src/main.rs
           git diff -- src/main.rs > "$evidence/adapter-main.patch"
           sha256sum src/winfsp_probe_link.rs Cargo.lock > "$evidence/inputs.sha256"
@@ -178,6 +220,40 @@ jobs:
           $hash = (Get-FileHash -LiteralPath "$evidence/ext4.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ext4.exe" | Set-Content "$evidence/exe.sha256"
           "WinFsp $((Get-Item -LiteralPath $winfsp).VersionInfo.ProductVersion)" >> "$evidence/source.txt"
+
+      - name: Download the same-run Linux fixture
+        if: github.event_name == 'push'
+        uses: actions/download-artifact@v4
+        with:
+          name: winfsp-copy-probe-fixture
+          path: ${{ runner.temp }}/winfsp-probe-fixture/
+
+      - name: Verify, open and release the disposable probe image
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inputDir = "$env:RUNNER_TEMP/winfsp-probe-fixture"
+          $evidence = "$env:RUNNER_TEMP/winfsp-probe-build"
+          if ((Get-Content -Raw "$inputDir/source-commit.txt").Trim() -cne $env:GITHUB_SHA) {
+            throw 'Fixture source revision mismatch'
+          }
+          if ((Get-Content -Raw "$inputDir/fixture.sha256").Trim() -cnotmatch '^([a-f0-9]{64})  fixture\.img$') {
+            throw 'Invalid Linux fixture digest'
+          }
+          $expectedHash = $Matches[1]
+          $before = (Get-FileHash -LiteralPath "$inputDir/fixture.img" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($before -cne $expectedHash) { throw 'Linux fixture digest mismatch' }
+          Copy-Item -LiteralPath "$inputDir/fixture.sha256" -Destination $evidence
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          & "$evidence/ext4.exe" --casefold-probe-open-release 2>&1 | Tee-Object "$evidence/open-release.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Select-String -Quiet -SimpleMatch 'Probe finished and released all 67108864 bytes unchanged' "$evidence/open-release.log")) {
+            throw 'Probe release verdict missing'
+          }
+          $after = (Get-FileHash -LiteralPath "$evidence/released.img" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($after -cne $expectedHash) { throw 'Released image digest mismatch' }
+          "$after  released.img" | Set-Content "$evidence/released.sha256"
 
       - name: Retain the probe build evidence
         if: always() && steps.probe-build.outcome != 'skipped' && github.event_name == 'push'

@@ -1,17 +1,21 @@
-//! Linked into the pinned adapter executable by the Windows build check.
+//! Private probe linked into the pinned adapter in the Windows test job.
 
 use fs_ext4::capi::fs_ext4_blockdev_cfg_t;
 use fs_ext4::fs::{WinFspCopyProbe, WinFspProbeFile};
 use fs_ext4::inode::Inode;
-use fs_ext4::{InodeRef, Result};
-use std::fs::File;
+use fs_ext4::{Error, InodeRef, Result};
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
 use std::hint::black_box;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
 
-type Probe = WinFspCopyProbe<File>;
+type Probe = WinFspCopyProbe<Image>;
 type Opened = (WinFspProbeFile, Inode);
 
 pub(crate) fn check_signatures() {
-    let mount: unsafe fn(Box<File>, fs_ext4_blockdev_cfg_t) -> Result<Probe> = Probe::mount;
+    let mount: unsafe fn(Box<Image>, fs_ext4_blockdev_cfg_t) -> Result<Probe> = Probe::mount;
     let create: fn(&mut Probe) -> Result<Opened> = Probe::create;
     let reopen: fn(&Probe, &[u8]) -> Result<Opened> = Probe::reopen;
     let inode: fn(&WinFspProbeFile) -> InodeRef = WinFspProbeFile::inode;
@@ -26,4 +30,116 @@ pub(crate) fn check_signatures() {
     black_box((
         mount, create, reopen, inode, stat, resize, write, set_mtime, flush, finish,
     ));
+}
+
+const IMAGE_SIZE: u64 = 64 * 1024 * 1024;
+
+struct Image(Mutex<File>);
+
+impl Image {
+    fn with_file(&self, operation: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+        let mut file = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("image lock poisoned"))?;
+        operation(&mut file)
+    }
+
+    fn transfer(
+        &self,
+        offset: u64,
+        length: u64,
+        operation: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> i32 {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > IMAGE_SIZE)
+        {
+            return 1;
+        }
+        i32::from(
+            self.with_file(|file| {
+                file.seek(SeekFrom::Start(offset))?;
+                operation(file)
+            })
+            .is_err(),
+        )
+    }
+}
+
+unsafe extern "C" fn read(ctx: *mut c_void, buf: *mut c_void, offset: u64, len: u64) -> i32 {
+    // The probe owns the context and supplies a valid buffer for each callback.
+    let image = unsafe { &*ctx.cast::<Image>() };
+    image.transfer(offset, len, |file| {
+        file.read_exact(unsafe { std::slice::from_raw_parts_mut(buf.cast(), len as usize) })
+    })
+}
+
+unsafe extern "C" fn write(ctx: *mut c_void, buf: *const c_void, offset: u64, len: u64) -> i32 {
+    let image = unsafe { &*ctx.cast::<Image>() };
+    image.transfer(offset, len, |file| {
+        file.write_all(unsafe { std::slice::from_raw_parts(buf.cast(), len as usize) })
+    })
+}
+
+unsafe extern "C" fn flush(ctx: *mut c_void) -> i32 {
+    let image = unsafe { &*ctx.cast::<Image>() };
+    i32::from(image.with_file(|file| file.sync_all()).is_err())
+}
+
+pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--casefold-probe-open-release")) {
+        return Ok(false);
+    }
+    anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
+
+    let root = PathBuf::from(
+        std::env::var_os("RUNNER_TEMP")
+            .ok_or_else(|| anyhow::anyhow!("missing runner temp directory"))?,
+    );
+    let fixture = root.join("winfsp-probe-fixture").join("fixture.img");
+    let released = root.join("winfsp-probe-build").join("released.img");
+    let metadata = fs::symlink_metadata(&fixture)?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() == IMAGE_SIZE,
+        "expected a regular 64 MiB Linux fixture"
+    );
+    let original = fs::read(&fixture)?;
+    anyhow::ensure!(original.len() as u64 == IMAGE_SIZE, "fixture size changed");
+
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    let mut file = options.open(&released)?;
+    file.write_all(&original)?;
+    file.sync_all()?;
+
+    let cfg = fs_ext4_blockdev_cfg_t {
+        context: std::ptr::null_mut(),
+        size_bytes: IMAGE_SIZE,
+        block_size: 0,
+        read: Some(read),
+        write: Some(write),
+        flush: Some(flush),
+    };
+    // The new file is owned by the synchronized callback context through finish.
+    let probe = unsafe { Probe::mount(Box::new(Image(Mutex::new(file))), cfg) }?;
+    #[cfg(windows)]
+    anyhow::ensure!(
+        matches!(File::open(&released), Err(error) if error.raw_os_error() == Some(32)),
+        "the mounted image did not refuse a second handle with a sharing violation"
+    );
+    anyhow::ensure!(
+        matches!(probe.reopen(b"copy-probe.bin"), Err(Error::NotFound)),
+        "expected the pre-create probe session"
+    );
+    probe.finish()?;
+    anyhow::ensure!(
+        fs::read(&released)? == original,
+        "released image differs from the Linux fixture"
+    );
+    println!("Probe finished and released all {IMAGE_SIZE} bytes unchanged");
+    Ok(true)
 }
