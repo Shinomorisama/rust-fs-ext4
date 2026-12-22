@@ -689,7 +689,13 @@ fn winfsp_copy_probe_sets_the_reopened_file_mtime() {
 #[cfg(feature = "winfsp-copy-probe")]
 #[test]
 fn winfsp_copy_probe_flushes_and_releases_the_copy() {
-    winfsp_copy_probe_check(WinFspProbeStep::FlushAndRelease);
+    winfsp_copy_probe_check(WinFspProbeStep::FlushAndRelease { fail_flush: false });
+}
+
+#[cfg(feature = "winfsp-copy-probe")]
+#[test]
+fn winfsp_copy_probe_keeps_recovery_after_failed_flush() {
+    winfsp_copy_probe_check(WinFspProbeStep::FlushAndRelease { fail_flush: true });
 }
 
 #[cfg(feature = "winfsp-copy-probe")]
@@ -699,7 +705,7 @@ enum WinFspProbeStep {
     Resize,
     Write,
     ModificationTime,
-    FlushAndRelease,
+    FlushAndRelease { fail_flush: bool },
 }
 
 #[cfg(feature = "winfsp-copy-probe")]
@@ -782,7 +788,7 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         WinFspProbeStep::Resize
             | WinFspProbeStep::Write
             | WinFspProbeStep::ModificationTime
-            | WinFspProbeStep::FlushAndRelease
+            | WinFspProbeStep::FlushAndRelease { .. }
     ) {
         assert!(matches!(
             session.resize_empty(&other_file, 5123),
@@ -807,7 +813,7 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         step,
         WinFspProbeStep::Write
             | WinFspProbeStep::ModificationTime
-            | WinFspProbeStep::FlushAndRelease
+            | WinFspProbeStep::FlushAndRelease { .. }
     ) {
         let payload: Vec<_> = (0..size).map(|i| ((i * 29 + 7) % 256) as u8).collect();
         let before = device.counts();
@@ -837,7 +843,7 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
 
     let before_mtime = if matches!(
         step,
-        WinFspProbeStep::ModificationTime | WinFspProbeStep::FlushAndRelease
+        WinFspProbeStep::ModificationTime | WinFspProbeStep::FlushAndRelease { .. }
     ) {
         let (seconds, nanos) = STRICT_COPY_MTIME;
         let attr = session.stat(&file).unwrap();
@@ -874,7 +880,8 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
     };
 
     let recover = features::Incompat::RECOVER.bits();
-    let before_flush = if matches!(step, WinFspProbeStep::FlushAndRelease) {
+    let failed_flush = matches!(step, WinFspProbeStep::FlushAndRelease { fail_flush: true });
+    let before_flush = if let WinFspProbeStep::FlushAndRelease { fail_flush } = step {
         let journal = read_checked_recovery_superblock(&session.session.fs)
             .unwrap()
             .unwrap();
@@ -887,7 +894,16 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         assert_recovery_required();
         let bytes = device.bytes();
         let counts = device.counts();
-        session.flush().unwrap();
+        if fail_flush {
+            device.fail_flush.store(counts[2] + 1, Ordering::SeqCst);
+            assert!(matches!(
+                session.flush(),
+                Err(Error::Io(error)) if error.to_string() == "flush callback returned 1"
+            ));
+            assert!(session.session.fs.operation_failed.load(Ordering::SeqCst));
+        } else {
+            session.flush().unwrap();
+        }
         assert_eq!(device.counts()[1..3], [counts[1], counts[2] + 1]);
         assert!(device.bytes() == bytes);
         let flushed = read_checked_recovery_superblock(&session.session.fs)
@@ -900,7 +916,14 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         None
     };
 
-    session.finish().unwrap();
+    let before_finish = device.counts();
+    let finish = session.finish();
+    if failed_flush {
+        assert!(matches!(finish, Err(Error::ReadOnly)));
+        assert_eq!(device.counts(), before_finish);
+    } else {
+        finish.unwrap();
+    }
     assert_eq!(Arc::strong_count(&device), 1);
     assert!(matches!(other.stat(&file), Err(Error::Stale)));
     assert_eq!(other_device.counts(), other_before);
@@ -909,14 +932,21 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
 
     device.writable.store(false, Ordering::SeqCst);
     let cold = Filesystem::mount_lazy(device.clone()).unwrap();
-    assert!(cold.sb.is_clean());
-    assert_eq!(cold.sb.feature_incompat & recover, 0);
+    assert_eq!(cold.sb.is_clean(), !failed_flush);
+    assert_eq!(cold.sb.feature_incompat & recover != 0, failed_flush);
     let released_image = device.bytes();
     if let Some((bytes, sequence)) = before_flush {
         let journal = read_checked_recovery_superblock(&cold).unwrap().unwrap();
         assert_eq!((journal.sequence, journal.start), (sequence, 0));
-        assert!(released_image[..1024] == bytes[..1024] && released_image[2048..] == bytes[2048..]);
-        println!("WinFsp copy probe flush and release: reopened inode {} generation {}, journal sequence {sequence}, cursor 0, explicit flush made zero writes and one flush, clean finish changed only the superblock", file.inode().ino, attr.generation);
+        if failed_flush {
+            assert!(released_image == bytes);
+            println!("WinFsp copy probe flush failure: reopened inode {} generation {}, journal sequence {sequence}, cursor 0, callback error propagated, finish refused with zero cleanup writes or flushes, recovery marker retained", file.inode().ino, attr.generation);
+        } else {
+            assert!(
+                released_image[..1024] == bytes[..1024] && released_image[2048..] == bytes[2048..]
+            );
+            println!("WinFsp copy probe flush and release: reopened inode {} generation {}, journal sequence {sequence}, cursor 0, explicit flush made zero writes and one flush, clean finish changed only the superblock", file.inode().ino, attr.generation);
+        }
     }
     let parent = cold.lookup_path_bytes(b"/fold_small").unwrap();
     let alias = cold.lookup_entry_at(parent, b"copy-probe.bin").unwrap();
@@ -944,7 +974,8 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
         WinFspProbeStep::Resize => "driver-probe-grown",
         WinFspProbeStep::Write => "driver-probe-written",
         WinFspProbeStep::ModificationTime => "driver-probe-timestamp",
-        WinFspProbeStep::FlushAndRelease => "driver-probe-flushed",
+        WinFspProbeStep::FlushAndRelease { fail_flush: true } => "driver-probe-flush-failed",
+        WinFspProbeStep::FlushAndRelease { fail_flush: false } => "driver-probe-flushed",
     };
     if let Some(before) = before_mtime {
         assert_eq!((released.mtime, released.mtime_nsec), STRICT_COPY_MTIME);
@@ -973,7 +1004,7 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
             let (seconds, nanos) = STRICT_COPY_MTIME;
             println!("WinFsp copy probe mtime: reopened inode {} generation {}, mtime {seconds}.{nanos:09}, access time and payload preserved, foreign update refused with zero device I/O", file.inode().ino, attr.generation);
         }
-        WinFspProbeStep::FlushAndRelease => {}
+        WinFspProbeStep::FlushAndRelease { .. } => {}
     }
 }
 

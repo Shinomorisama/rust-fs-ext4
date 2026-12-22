@@ -199,6 +199,12 @@ jobs:
             grep -Fq "WinFsp copy probe flush and release:" tmp/strict-casefold-copy/probe-flush-plan.log
             target/debug/examples/casefold_copy_reference --probe-flush
             FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
+              cargo test --locked --features winfsp-copy-probe --lib fs::guarded_chmod::tests::create_calls::winfsp_copy_probe_keeps_recovery_after_failed_flush -- --exact --nocapture \
+              2>&1 | tee tmp/strict-casefold-copy/probe-flush-failed-plan.log
+            grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/probe-flush-failed-plan.log
+            grep -Fq "WinFsp copy probe flush failure:" tmp/strict-casefold-copy/probe-flush-failed-plan.log
+            target/debug/examples/casefold_copy_reference --recover-failed-probe-flush
+            FS_EXT4_STRICT_CASEFOLD_POST_CREATE="$FS_EXT4_STRICT_CASEFOLD_CONTENT_OUTPUT/fixture.img" \
               cargo test --locked --lib fs::guarded_chmod::tests::create_calls::strict_copy_callback_session_sets_the_bound_file_mtime -- --exact --nocapture \
               2>&1 | tee tmp/strict-casefold-copy/callback-mtime-plan.log
             grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" tmp/strict-casefold-copy/callback-mtime-plan.log
@@ -269,6 +275,7 @@ jobs:
             sha256sum -c copy-timestamp.sha256
             sha256sum -c probe-mtime.sha256
             sha256sum -c probe-flush.sha256
+            sha256sum -c probe-flush-failed-content.sha256
             sha256sum -c callback-mtime.sha256
             sha256sum -c callback-flush.sha256
             sha256sum -c callback-flush-failed-content.sha256
@@ -308,6 +315,7 @@ jobs:
             grep -Fxq 'Linux and the checked driver agree on the payload and modification time after one copy session' session.log
             grep -Fxq 'Linux verifies modification time, preserved access time and all 5123 bytes after the private probe update' session.log
             grep -Fxq 'Linux verifies all 5123 bytes and timestamps after explicit private probe flush and finish' session.log
+            grep -Fxq 'Linux recovers all 5123 committed bytes and timestamps after the failed private probe flush' session.log
             grep -Fxq 'Linux verifies modification time, preserved access time and all 5123 bytes after the private callback update' session.log
             grep -Fxq 'Linux verifies all 5123 bytes and timestamps after explicit private callback flush and finish' session.log
             grep -Fxq 'Linux recovers all 5123 committed bytes and timestamps after the failed private callback flush' session.log

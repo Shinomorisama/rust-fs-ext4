@@ -329,6 +329,7 @@ enum ContentRecovery {
     FailedCheckedWrite,
     FailedCheckedCheckpoint,
     FailedCallbackFlush,
+    FailedProbeFlush,
 }
 
 #[cfg(unix)]
@@ -364,6 +365,12 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
             "linux-copy-timestamp",
             "Linux recovers all 5123 committed bytes and timestamps after the failed private callback flush",
         ),
+        ContentRecovery::FailedProbeFlush => (
+            "probe-flush-failed",
+            "probe-flush",
+            "linux-copy-timestamp",
+            "Linux recovers all 5123 committed bytes and timestamps after the failed private probe flush",
+        ),
     };
     let interrupted = dir.join(format!("driver-{boundary}.img"));
     let recovered = dir.join(format!("recovered-{phase}.img"));
@@ -376,7 +383,10 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
     );
     fs::write(recovered, &before).unwrap();
 
-    let timestamp = matches!(recovery, ContentRecovery::FailedCallbackFlush);
+    let timestamp = matches!(
+        recovery,
+        ContentRecovery::FailedCallbackFlush | ContentRecovery::FailedProbeFlush
+    );
     let guest = content_guest(if timestamp { "copy-timestamp" } else { phase });
     let replay_guest = if timestamp {
         assert!(!dirty.is_clean());
@@ -416,7 +426,8 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
     let expected_state = match recovery {
         ContentRecovery::FailedCheckedWrite
         | ContentRecovery::FailedCheckedCheckpoint
-        | ContentRecovery::FailedCallbackFlush => dirty.state,
+        | ContentRecovery::FailedCallbackFlush
+        | ContentRecovery::FailedProbeFlush => dirty.state,
         _ => fs_ext4::superblock::EXT4_VALID_FS,
     };
     let (blocks, inodes, group_blocks, group_inodes) = check_reference_image_with_state(
@@ -709,6 +720,9 @@ fn main() {
         }
         Some("--recover-failed-callback-flush") => {
             return recover_driver_content(&dir, ContentRecovery::FailedCallbackFlush)
+        }
+        Some("--recover-failed-probe-flush") => {
+            return recover_driver_content(&dir, ContentRecovery::FailedProbeFlush)
         }
         Some("--sparse-grow") => return compare_copy_step(&dir, CopyComparison::SparseGrow),
         Some("--full-content") => return compare_copy_step(&dir, CopyComparison::FullWrite),
