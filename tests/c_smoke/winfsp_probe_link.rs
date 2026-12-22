@@ -9,7 +9,8 @@ use std::fs::{self, File, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 type Probe = WinFspCopyProbe<Image>;
 type Opened = (WinFspProbeFile, Inode);
@@ -34,12 +35,21 @@ pub(crate) fn check_signatures() {
 
 const IMAGE_SIZE: u64 = 64 * 1024 * 1024;
 
-struct Image(Mutex<File>);
+#[derive(Default)]
+struct IoCounts {
+    writes: AtomicUsize,
+    flushes: AtomicUsize,
+}
+
+struct Image {
+    file: Mutex<File>,
+    counts: Arc<IoCounts>,
+}
 
 impl Image {
     fn with_file(&self, operation: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
         let mut file = self
-            .0
+            .file
             .lock()
             .map_err(|_| io::Error::other("image lock poisoned"))?;
         operation(&mut file)
@@ -77,6 +87,7 @@ unsafe extern "C" fn read(ctx: *mut c_void, buf: *mut c_void, offset: u64, len: 
 
 unsafe extern "C" fn write(ctx: *mut c_void, buf: *const c_void, offset: u64, len: u64) -> i32 {
     let image = unsafe { &*ctx.cast::<Image>() };
+    image.counts.writes.fetch_add(1, Relaxed);
     image.transfer(offset, len, |file| {
         file.write_all(unsafe { std::slice::from_raw_parts(buf.cast(), len as usize) })
     })
@@ -84,6 +95,7 @@ unsafe extern "C" fn write(ctx: *mut c_void, buf: *const c_void, offset: u64, le
 
 unsafe extern "C" fn flush(ctx: *mut c_void) -> i32 {
     let image = unsafe { &*ctx.cast::<Image>() };
+    image.counts.flushes.fetch_add(1, Relaxed);
     i32::from(image.with_file(|file| file.sync_all()).is_err())
 }
 
@@ -91,6 +103,7 @@ enum Mode {
     OpenRelease,
     CreateReopen,
     WritePayload,
+    TimestampedCopy,
 }
 
 pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
@@ -99,6 +112,7 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Some("--casefold-probe-open-release") => Mode::OpenRelease,
         Some("--casefold-probe-create-reopen") => Mode::CreateReopen,
         Some("--casefold-probe-write-payload") => Mode::WritePayload,
+        Some("--casefold-probe-timestamp-flush") => Mode::TimestampedCopy,
         _ => return Ok(false),
     };
     anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
@@ -112,6 +126,7 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Mode::OpenRelease => "released.img",
         Mode::CreateReopen => "driver-probe-reopen.img",
         Mode::WritePayload => "driver-copy-content.img",
+        Mode::TimestampedCopy => "driver-copy-timestamp.img",
     };
     let released = root.join("winfsp-probe-build").join(output);
     let metadata = fs::symlink_metadata(&fixture)?;
@@ -139,7 +154,12 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         flush: Some(flush),
     };
     // The new file is owned by the synchronized callback context through finish.
-    let mut probe = unsafe { Probe::mount(Box::new(Image(Mutex::new(file))), cfg) }?;
+    let counts = Arc::new(IoCounts::default());
+    let image = Box::new(Image {
+        file: Mutex::new(file),
+        counts: Arc::clone(&counts),
+    });
+    let mut probe = unsafe { Probe::mount(image, cfg) }?;
     #[cfg(windows)]
     anyhow::ensure!(
         matches!(File::open(&released), Err(error) if error.raw_os_error() == Some(32)),
@@ -175,7 +195,7 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         "reopened probe is not the expected empty regular file"
     );
 
-    if matches!(mode, Mode::WritePayload) {
+    if matches!(mode, Mode::WritePayload | Mode::TimestampedCopy) {
         let size = 5123;
         let grown = probe.resize_empty(&reopened, size)?;
         anyhow::ensure!(
@@ -189,6 +209,41 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
             (written.size, written.blocks, written.generation) == (size, 16, attr.generation),
             "write changed the generation, size or expected allocation"
         );
+        if matches!(mode, Mode::TimestampedCopy) {
+            let (seconds, nanos) = (1_700_000_123, 456_789_100);
+            let updated = probe.set_mtime(&reopened, seconds, nanos)?;
+            anyhow::ensure!(
+                (updated.mtime, updated.mtime_nsec) == (seconds, nanos)
+                    && (updated.atime, updated.atime_nsec) == (written.atime, written.atime_nsec),
+                "timestamp update did not set modification time and preserve access time"
+            );
+            anyhow::ensure!(
+                (updated.size, updated.blocks, updated.generation)
+                    == (written.size, written.blocks, written.generation)
+                    && updated.block == written.block,
+                "timestamp update changed the file mapping or generation"
+            );
+            let writes_before = counts.writes.load(Relaxed);
+            let flushes_before = counts.flushes.load(Relaxed);
+            probe.flush()?;
+            let writes = counts.writes.load(Relaxed) - writes_before;
+            let flushes = counts.flushes.load(Relaxed) - flushes_before;
+            anyhow::ensure!(
+                (writes, flushes) == (0, 1),
+                "unexpected device I/O during explicit flush"
+            );
+
+            let atime_ns =
+                i128::from(written.atime) * 1_000_000_000 + i128::from(written.atime_nsec);
+            fs::write(
+                released.with_file_name("driver-copy-timestamp-before.json"),
+                format!("{{\"atime_ns\":{atime_ns}}}\n"),
+            )?;
+            fs::write(
+                released.with_file_name("timestamp-flush.json"),
+                format!("{{\"writes\":{writes},\"flushes\":{flushes}}}\n"),
+            )?;
+        }
         probe.finish()?;
         println!(
             "{{\"inode\":{},\"generation\":{},\"sparse_size\":{},\"sparse_sectors\":{},\"size\":{},\"sectors\":{}}}",

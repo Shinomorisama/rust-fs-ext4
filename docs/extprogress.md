@@ -12,14 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify the timestamped Windows probe copy after explicit flush and release.**
-Verify the exact-source [Windows payload result](#windows-writes-the-full-payload-through-the-reopened-probe-file).
-Reuse the same image and bound handle. Set the verified modification time
-after the full write, preserve access time, explicitly flush, then finish.
-Use the pinned Linux harness to compare the cold file with the timestamped
-Linux reference. Check the stored name, inode, exact bytes and both
-timestamps. Keep public casefold write refusal. Stop after this one
-timestamped copy comparison.
+**Next `do next` · mount the private probe image through the WinFsp host and release it.**
+Verify the exact-source [Windows timestamp and flush result](#windows-flushes-the-timestamped-probe-copy).
+Use the same verified disposable image and exclusive scratch adapter
+context. Connect the private session to an opt-in WinFsp host with the
+minimal callbacks needed to expose the root and the fixed probe directory.
+Verify that Windows can see the mounted path, then stop the host before
+consuming the session on finish. Compare the released image byte-for-byte
+with the input and verify that Windows has released the mount point. Keep
+public casefold write refusal. Stop after this one host lifecycle check.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -46,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The opt-in probe verified the complete copy, clean release and failed-flush recovery in Linux. In Windows, the scratch adapter passed exclusive admission, byte-identical release and empty create followed by alias reopen. It now grows the reopened file and writes the full payload. Exact-source comparison is pending at push. Writable WinFsp and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. In Windows, the scratch probe passed exclusive image admission, alias reopen, sparse resize and the full payload comparison. It now checks timestamp preservation and explicit flush before finish. Exact-source comparison is pending at push. The private WinFsp host mount, writable callbacks and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -175,6 +176,22 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows flushes the timestamped probe copy
+
+The scratch adapter completes the 5,123-byte copy on the reopened
+probe handle, sets the reference modification time and verifies that
+access time and the inode mapping stay the same. The explicit flush
+issues one successful device flush and zero writes before finish releases
+the image.
+
+The pinned Linux VM creates its own timestamped copy from the same input.
+A fresh read-only mount compares the stored spelling, the alias, the full
+payload, the precise modification time and the preserved access time.
+The comparison verifies the Windows-reported inode and generation and
+runs all five filesystem checker passes. Exact-source comparison is
+pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-probe-windows-timestamp-flush/`.
+
 ### Windows writes the full payload through the reopened probe file
 
 The scratch Windows adapter creates the destination and reopens its case
@@ -188,9 +205,10 @@ from the verified fixture. Its cold comparison verifies the alias,
 stored name, exact bytes, inode and two data blocks. It checks the
 generation against the Windows result and runs all five filesystem
 checker passes on both images. The empty-file and unchanged-image
-controls remain in the workflow. Exact-source comparison is pending
-at push. Local evidence is under
+controls passed in the exact-source comparison for `7340a1e`.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-probe-windows-payload/`.
+[Windows and Linux VMs](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50954706171) · [Verified comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50954706171/artifacts/17504391695)
 
 ### Windows creates and reopens the empty casefold probe file
 

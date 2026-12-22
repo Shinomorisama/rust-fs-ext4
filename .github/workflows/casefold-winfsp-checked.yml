@@ -280,6 +280,21 @@ jobs:
           $hash = (Get-FileHash -LiteralPath "$evidence/driver-copy-content.img" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  driver-copy-content.img" | Set-Content "$evidence/write-payload.sha256"
 
+      - name: Timestamp and explicitly flush the completed probe copy
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-probe-build"
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          & "$evidence/ext4.exe" --casefold-probe-timestamp-flush 2>&1 | Tee-Object "$evidence/timestamp-copy.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @('driver-copy-timestamp.img', 'driver-copy-timestamp-before.json', 'timestamp-flush.json') |
+            ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath "$evidence/$_" -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $_"
+            } | Set-Content "$evidence/timestamp-copy.sha256"
+
       - name: Retain the probe build evidence
         if: always() && steps.probe-build.outcome != 'skipped' && github.event_name == 'push'
         uses: actions/upload-artifact@v4
@@ -362,7 +377,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Compare the empty and filled files on cold Linux mounts
+      - name: Compare the empty, filled and timestamped files on cold Linux mounts
         id: compare-copy
         run: |
           set -euo pipefail
@@ -374,14 +389,17 @@ jobs:
           (cd "$fixture" && sha256sum -c fixture.sha256)
           (cd "$windows" && tr -d '\r' < create-reopen.sha256 | sha256sum -c -)
           (cd "$windows" && tr -d '\r' < write-payload.sha256 | sha256sum -c -)
+          (cd "$windows" && tr -d '\r' < timestamp-copy.sha256 | sha256sum -c -)
           cp "$windows/driver-probe-reopen.img" "$fixture/driver-probe-reopen.img"
           cp "$windows/driver-copy-content.img" "$fixture/driver-copy-content.img"
+          cp "$windows/driver-copy-timestamp.img" "$windows/driver-copy-timestamp-before.json" "$fixture/"
           cargo build --locked --example casefold_copy_reference
           ../fs-linux-test-harness/scripts/vm.sh session bash -euo pipefail -c '
             target/debug/examples/casefold_copy_reference --probe-reopen
             target/debug/examples/casefold_copy_reference --copy-content
+            target/debug/examples/casefold_copy_reference --copy-timestamp
           ' 2>&1 | tee "$fixture/windows-compare.log"
-          (cd "$fixture" && sha256sum -c probe-reopen.sha256 && sha256sum -c copy-content.sha256)
+          (cd "$fixture" && sha256sum -c probe-reopen.sha256 && sha256sum -c copy-content.sha256 && sha256sum -c copy-timestamp.sha256)
           python3 - "$fixture" "$windows" <<'PY'
           import json
           from pathlib import Path
@@ -392,14 +410,18 @@ jobs:
           for operation, phase in [
               ("create-reopen", "driver-probe-reopen"),
               ("write-payload", "driver-copy-content"),
+              ("timestamp-copy", "driver-copy-timestamp"),
           ]:
               observed = json.loads((windows / f"{operation}.log").read_text(encoding="utf-8-sig"))
               cold = json.loads((fixture / f"{phase}.json").read_text())
               inode = observed["inode"]
               assert inode == cold["inode"] == cold["alias_inode"]
-              if operation == "write-payload":
+              if operation != "create-reopen":
                   assert (observed["sparse_size"], observed["sparse_sectors"]) == (5123, 0)
                   assert (observed["size"], observed["sectors"]) == (cold["size"], cold["sectors"]) == (5123, 16)
+              if operation == "timestamp-copy":
+                  assert json.loads((windows / "timestamp-flush.json").read_text()) == {"writes": 0, "flushes": 1}
+                  assert cold["mtime_ns"] == 1_700_000_123_456_789_100 and cold["atime_preserved"] is True
               # The comparator has already verified one group, 4 KiB blocks and 256-byte inodes.
               with (fixture / f"{phase}.img").open("rb") as image:
                   image.seek(4096)
@@ -432,8 +454,16 @@ jobs:
             tmp/strict-casefold-copy/linux-copy-content.json
             tmp/strict-casefold-copy/linux-copy-content.e2fsck.txt
             tmp/strict-casefold-copy/copy-content.sha256
+            tmp/strict-casefold-copy/driver-copy-timestamp.json
+            tmp/strict-casefold-copy/driver-copy-timestamp-before.json
+            tmp/strict-casefold-copy/driver-copy-timestamp.e2fsck.txt
+            tmp/strict-casefold-copy/linux-copy-timestamp.json
+            tmp/strict-casefold-copy/linux-copy-timestamp-before.json
+            tmp/strict-casefold-copy/linux-copy-timestamp.e2fsck.txt
+            tmp/strict-casefold-copy/copy-timestamp.sha256
             tmp/strict-casefold-copy/windows-create-reopen.json
             tmp/strict-casefold-copy/windows-write-payload.json
+            tmp/strict-casefold-copy/windows-timestamp-copy.json
             tmp/strict-casefold-copy/windows-compare.log
             tmp/strict-casefold-copy/windows-vm-status.log
           if-no-files-found: error
