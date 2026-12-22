@@ -58,6 +58,7 @@ jobs:
           ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" --content-reference \
             2>&1 | tee "$evidence/prepare.log"
           cp tmp/strict-casefold-copy/fixture.img "$evidence/fixture.img"
+          cp tmp/strict-casefold-copy/empty.json "$evidence/empty.json"
           git rev-parse HEAD > "$evidence/source-commit.txt"
           git -C ../fs-linux-test-harness rev-parse HEAD > "$evidence/harness-commit.txt"
           cp test-disks/casefold-oracle-profile.json "$evidence/oracle-profile.json"
@@ -255,6 +256,18 @@ jobs:
           if ($after -cne $expectedHash) { throw 'Released image digest mismatch' }
           "$after  released.img" | Set-Content "$evidence/released.sha256"
 
+      - name: Create and reopen the empty probe file
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-probe-build"
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          & "$evidence/ext4.exe" --casefold-probe-create-reopen 2>&1 | Tee-Object "$evidence/create-reopen.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath "$evidence/driver-probe-reopen.img" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  driver-probe-reopen.img" | Set-Content "$evidence/create-reopen.sha256"
+
       - name: Retain the probe build evidence
         if: always() && steps.probe-build.outcome != 'skipped' && github.event_name == 'push'
         uses: actions/upload-artifact@v4
@@ -305,6 +318,95 @@ jobs:
         with:
           name: ${{ inputs.trace_copy && 'winfsp-checked-trace' || inputs.casefold && 'winfsp-checked-casefold' || 'winfsp-checked-image' }}
           path: ${{ runner.temp }}/winfsp-checked/
+          if-no-files-found: error
+          retention-days: 30
+
+  check-probe-reopen:
+    needs: checked-image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CHORE_VERSION: "0.11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-copy-probe-fixture
+          path: tmp/strict-casefold-copy
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-copy-probe-build
+          path: tmp/winfsp-probe-build
+      - run: scripts/ci-install-chore.sh
+      - run: chore siblings
+      - name: Verify pinned comparison dependencies
+        run: |
+          test "$(git -C ../rust-fs-core rev-parse HEAD)" = 9e900154a7dff2a6c8f136db31def33bed9f09cc
+          test "$(git -C ../fs-linux-test-harness rev-parse HEAD)" = 7e0a84291c76fe4c762143f6f6d5787cc11749e7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
+      - name: Compare the Windows-created file on a cold Linux mount
+        id: compare-reopen
+        run: |
+          set -euo pipefail
+          fixture=tmp/strict-casefold-copy
+          windows=tmp/winfsp-probe-build
+          test "$(cat "$fixture/source-commit.txt")" = "$GITHUB_SHA"
+          tr -d '\r' < "$windows/source.txt" | grep -Fx "Casefold ext4 $GITHUB_SHA"
+          cmp "$fixture/fixture.sha256" "$windows/fixture.sha256"
+          (cd "$fixture" && sha256sum -c fixture.sha256)
+          (cd "$windows" && tr -d '\r' < create-reopen.sha256 | sha256sum -c -)
+          cp "$windows/driver-probe-reopen.img" "$fixture/driver-probe-reopen.img"
+          cargo build --locked --example casefold_copy_reference
+          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" --probe-reopen \
+            2>&1 | tee "$fixture/reopen-compare.log"
+          (cd "$fixture" && sha256sum -c probe-reopen.sha256)
+          python3 - "$fixture" "$windows" <<'PY'
+          import json
+          from pathlib import Path
+          import struct
+          import sys
+
+          fixture, windows = map(Path, sys.argv[1:])
+          observed = json.loads((windows / "create-reopen.log").read_text(encoding="utf-8-sig"))
+          cold = json.loads((fixture / "driver-probe-reopen.json").read_text())
+          inode = observed["inode"]
+          assert inode == cold["inode"] == cold["alias_inode"]
+          # The comparator has already verified one group, 4 KiB blocks and 256-byte inodes.
+          with (fixture / "driver-probe-reopen.img").open("rb") as image:
+              image.seek(4096)
+              group = image.read(64)
+              low = struct.unpack_from("<I", group, 0x08)[0]
+              high = struct.unpack_from("<I", group, 0x28)[0]
+              image.seek((high << 32 | low) * 4096 + (inode - 1) * 256 + 0x64)
+              assert struct.unpack("<I", image.read(4))[0] == observed["generation"]
+          (fixture / "windows-identity.json").write_text(json.dumps(observed) + "\n")
+          PY
+      - name: Verify comparison VM shutdown
+        if: always() && steps.compare-reopen.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          status=0
+          chore vm:status > tmp/strict-casefold-copy/reopen-vm-status.log 2>&1 || status=$?
+          test "$status" -eq 1
+          grep -Fxq 'vm: rust-fs-ext4 is not running (stopped)' tmp/strict-casefold-copy/reopen-vm-status.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winfsp-copy-probe-reopen
+          path: |
+            tmp/strict-casefold-copy/source-commit.txt
+            tmp/strict-casefold-copy/empty.json
+            tmp/strict-casefold-copy/driver-probe-reopen.json
+            tmp/strict-casefold-copy/driver-probe-reopen.e2fsck.txt
+            tmp/strict-casefold-copy/probe-reopen.sha256
+            tmp/strict-casefold-copy/windows-identity.json
+            tmp/strict-casefold-copy/reopen-compare.log
+            tmp/strict-casefold-copy/reopen-vm-status.log
           if-no-files-found: error
           retention-days: 30
 

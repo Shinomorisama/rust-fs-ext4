@@ -89,9 +89,11 @@ unsafe extern "C" fn flush(ctx: *mut c_void) -> i32 {
 
 pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--casefold-probe-open-release")) {
-        return Ok(false);
-    }
+    let create = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--casefold-probe-open-release") => false,
+        Some("--casefold-probe-create-reopen") => true,
+        _ => return Ok(false),
+    };
     anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
 
     let root = PathBuf::from(
@@ -99,7 +101,12 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
             .ok_or_else(|| anyhow::anyhow!("missing runner temp directory"))?,
     );
     let fixture = root.join("winfsp-probe-fixture").join("fixture.img");
-    let released = root.join("winfsp-probe-build").join("released.img");
+    let output = if create {
+        "driver-probe-reopen.img"
+    } else {
+        "released.img"
+    };
+    let released = root.join("winfsp-probe-build").join(output);
     let metadata = fs::symlink_metadata(&fixture)?;
     anyhow::ensure!(
         metadata.is_file() && metadata.len() == IMAGE_SIZE,
@@ -125,7 +132,7 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         flush: Some(flush),
     };
     // The new file is owned by the synchronized callback context through finish.
-    let probe = unsafe { Probe::mount(Box::new(Image(Mutex::new(file))), cfg) }?;
+    let mut probe = unsafe { Probe::mount(Box::new(Image(Mutex::new(file))), cfg) }?;
     #[cfg(windows)]
     anyhow::ensure!(
         matches!(File::open(&released), Err(error) if error.raw_os_error() == Some(32)),
@@ -135,11 +142,35 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         matches!(probe.reopen(b"copy-probe.bin"), Err(Error::NotFound)),
         "expected the pre-create probe session"
     );
-    probe.finish()?;
-    anyhow::ensure!(
-        fs::read(&released)? == original,
-        "released image differs from the Linux fixture"
-    );
-    println!("Probe finished and released all {IMAGE_SIZE} bytes unchanged");
+    if create {
+        let (file, created) = probe.create()?;
+        let expected = file.inode();
+        drop(file);
+        let (reopened, attr) = probe.reopen(b"copy-probe.bin")?;
+        anyhow::ensure!(
+            reopened.inode() == expected
+                && expected.generation == Some(created.generation)
+                && attr.generation == created.generation,
+            "alternate spelling changed the inode or generation"
+        );
+        anyhow::ensure!(
+            attr.is_file()
+                && (attr.mode & 0o777, attr.size, attr.blocks, attr.links_count)
+                    == (0o644, 0, 0, 1),
+            "reopened probe is not the expected empty regular file"
+        );
+        probe.finish()?;
+        println!(
+            "{{\"inode\":{},\"generation\":{}}}",
+            expected.ino, attr.generation
+        );
+    } else {
+        probe.finish()?;
+        anyhow::ensure!(
+            fs::read(&released)? == original,
+            "released image differs from the Linux fixture"
+        );
+        println!("Probe finished and released all {IMAGE_SIZE} bytes unchanged");
+    }
     Ok(true)
 }

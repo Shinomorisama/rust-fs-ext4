@@ -12,13 +12,13 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · create and reopen the probe file from the scratch Windows adapter.**
-Verify the exact-source [Windows image result](#the-windows-probe-opens-and-releases-the-verified-linux-image).
-Reuse the verified same-run fixture and exclusive image context. Create
-one empty probe file through the checked session on Windows, then reopen
-by its alternate spelling and verify one inode and generation. Finish
-and check the released image with the pinned Linux harness. Keep public
-casefold write refusal. Stop after the create and reopen comparison.
+**Next `do next` · write the full payload through the reopened Windows probe handle.**
+Verify the exact-source [Windows create and reopen result](#windows-creates-and-reopens-the-empty-casefold-probe-file).
+Reuse the verified image and bound handle. Grow the reopened empty file
+to 5,123 bytes, verify the sparse extent, then write the reference payload
+at offset zero. Verify the original inode and generation, two data blocks
+and the exact bytes in the Linux VM after release. Keep public casefold
+write refusal. Stop after this one payload comparison.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -45,7 +45,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The opt-in probe verified the complete copy, clean release and failed-flush recovery in Linux. Linking the probe into the pinned Windows adapter passed. The scratch adapter now checks exclusive admission and byte-identical release of the same-run Linux input. Exact-source Windows execution is pending at push. Writable WinFsp and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The opt-in probe verified the complete copy, clean release and failed-flush recovery in Linux. In Windows, the scratch adapter linked the probe and passed exclusive admission and byte-identical release. It now checks creating one empty file and reopening by its case alias, with the released image checked in Linux. Exact-source comparison is pending at push. Writable WinFsp and hardware remain open. |
 
 ## Route to a working card
 
@@ -174,6 +174,22 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows creates and reopens the empty casefold probe file
+
+The scratch adapter uses the same-run Linux fixture and creates a fresh
+exclusive image copy. It creates one empty file, drops the create handle
+and reopens the alternate spelling. The probe checks the same inode and
+generation, mode, zero size, zero data blocks and one link before finish.
+The unchanged-image control runs on a separate copy.
+
+The pinned Linux harness opens the alias first on a fresh read-only mount
+and compares the report with the same-run Linux-created file. It checks the
+original spelling, one new inode, unchanged free blocks and all five
+filesystem checker passes. The comparison also checks the Windows-reported
+generation against the inode on disk. Exact-source comparison is pending
+at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-probe-windows-create-reopen/`.
+
 ### The Windows probe opens and releases the verified Linux image
 
 The pinned Linux harness generates a fresh strict pre-create image and
@@ -185,9 +201,11 @@ exclusive, synchronized callback handle through checked finish.
 The probe tests that Windows refuses a second file handle while the
 session owns the image. It finishes the pre-create session and compares
 the released image byte-for-byte with the fixture. The workflow checks
-the released digest and retains the image and logs. Exact-source Windows
-execution is pending at push. Local evidence is under
+the released digest and retains the image and logs. The exact-source run
+passed for `25f5e9d`, and the verified archives contain identical 64 MiB
+images. Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-probe-windows-open-release/`.
+[Windows VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50950432226) · [Linux fixture](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50950432226/artifacts/17502277910) · [Windows evidence](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50950432226/artifacts/17502233588)
 
 ### The opt-in probe links with the pinned WinFsp adapter
 
