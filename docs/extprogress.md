@@ -12,15 +12,14 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · build the opt-in probe with the pinned WinFsp adapter.**
-Verify the exact-source [failed flush result](#linux-recovers-the-completed-winfsp-probe-copy-after-a-failed-flush).
-Use the [pinned adapter and Windows toolchain](#the-windows-copy-needs-a-session-and-a-bound-file-handle)
-in a disposable Windows VM checkout. Add a build-only smoke check that
-links the opt-in session and bound file handle with the adapter and confirms
-the create, reopen, resize, write, timestamp, flush and finish signatures.
-Record the source pins, toolchain versions and build result. Keep public
-casefold write refusal. Stop at the build check and leave mounting the
-disposable image for a later batch.
+**Next `do next` · open and release the verified probe image from the scratch Windows adapter.**
+Verify the exact-source [Windows build result](#the-opt-in-probe-links-with-the-pinned-winfsp-adapter).
+Generate a strict pre-create fixture with the pinned Linux harness and
+transfer it with its source and digest to the Windows VM in the same run.
+In the scratch adapter, open only an exclusive, verified regular image
+copy through the opt-in session, then finish and compare it byte-for-byte
+with the input. The regular adapter and public casefold write refusal stay
+in place. Stop after the image-open and release check.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -47,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The opt-in probe has verified create, reopen, sparse resize, write, modification time and clean release in Linux. The probe now exercises failed-flush retention and Linux recovery. Exact-source comparison is pending at push. The Windows probe build, writable WinFsp and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The opt-in probe verified the complete copy, clean release and failed-flush recovery in Linux. A build-only check links the probe methods into the pinned Windows adapter executable. Its exact-source Windows result is pending at push. Probe image admission in Windows, writable WinFsp and hardware remain open. |
 
 ## Route to a working card
 
@@ -176,6 +175,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The opt-in probe links with the pinned WinFsp adapter
+
+The checked-image workflow's push job builds the pinned adapter on the
+Windows runner with both its WinFsp mount feature and the ext4 library's
+opt-in copy probe feature. In the runner's adapter checkout, the smoke
+module holds typed function references for mount, create, reopen,
+inode identity, stat, resize, write, modification time, flush and finish.
+The adapter's executable links these references without opening an image.
+The existing manually dispatched image checks retain their original mode.
+
+The workflow records the source revisions, toolchain versions, input
+digests, build log and executable digest. The build uses the adapter's
+unchanged lockfile and the `x86_64-pc-windows-gnullvm` target. Exact-source
+Windows evidence is pending at push. The next check exercises admission
+and clean release of the verified disposable image. Local evidence is
+under `casefold-evidence/checked-recovery-admission/winfsp-probe-windows-build/`.
+
 ### Linux recovers the completed WinFsp probe copy after a failed flush
 
 The focused test creates, reopens, resizes, writes and timestamps the
@@ -190,8 +206,10 @@ the recovery and cold read-only mounts to the timestamped reference. It
 checks the alias, original spelling, all 5,123 bytes, two data blocks,
 both timestamps and five filesystem checker passes. It checks that
 Linux clears the recovery marker and retains the original failed image
-for comparison. Exact-source comparison is pending at push. Local evidence
+for comparison. The exact-source comparison passed for `00e984f`.
+Local evidence
 is under `casefold-evidence/checked-recovery-admission/winfsp-probe-flush-failed/`.
+[Linux VM](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50945748797) · [Verified archive](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50945748797/artifacts/17500273445)
 
 ### The WinFsp probe copy flushes and releases cleanly
 

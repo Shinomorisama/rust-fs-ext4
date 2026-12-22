@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/casefold-winfsp-checked.yml
       - tests/c_smoke/winfsp_checked.py
+      - tests/c_smoke/winfsp_probe_link.rs
   workflow_dispatch:
     inputs:
       adapter_patch:
@@ -36,13 +37,14 @@ jobs:
       - run: python3 -m py_compile tests/c_smoke/winfsp_checked.py
 
   checked-image:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/casefold-rw'
+    if: github.ref == 'refs/heads/casefold-rw'
     runs-on: windows-latest
     timeout-minutes: 25
     env:
       ADAPTER_SHA: 393665e6cf7277422385154deeb8d2e4401dfa93
       PATCH_SHA: ${{ inputs.trace_copy && 'b2a0c8ed26770aa66b1513aca38e8d1365ff06d6fc604275f6576e47538cefba' || 'ffbe8674b30cc91fc24aae70d43eecdf61e307be53197e30a4457c852bbfe9ab' }}
       CORE_SHA: f62c1173141ab21f37eec8708682009e2aa6e760
+      LLVM_MINGW_VERSION: '20260421'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,13 +70,15 @@ jobs:
       - name: Prepare WinFsp and the Windows toolchain
         uses: ./windows/toolchain
         with:
-          llvm-mingw-version: '20260421'
+          llvm-mingw-version: ${{ env.LLVM_MINGW_VERSION }}
 
       - uses: actions/setup-python@v5
+        if: github.event_name == 'workflow_dispatch'
         with:
           python-version: '3.12'
 
       - name: Verify and apply the scratch adapter patch
+        if: github.event_name == 'workflow_dispatch'
         shell: python {0}
         working-directory: windows/ext4-win-driver
         env:
@@ -107,6 +111,7 @@ jobs:
 
       - name: Build the exact WinFsp adapter and library
         id: build
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         working-directory: windows/ext4-win-driver
         run: |
@@ -124,7 +129,67 @@ jobs:
           cargo build --release --locked --features mount --target x86_64-pc-windows-gnullvm \
             2>&1 | tee "$evidence/build.log"
 
+      - name: Build and link the private copy probe
+        id: probe-build
+        if: github.event_name == 'push'
+        shell: bash
+        working-directory: windows/ext4-win-driver
+        run: |
+          set -euo pipefail
+          evidence="$(cygpath -u "$RUNNER_TEMP")/winfsp-probe-build"
+          mkdir -p "$evidence"
+          test "$(git rev-parse HEAD)" = "$ADAPTER_SHA"
+          test "$(git -C ../../probe-source rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C ../rust-fs-core rev-parse HEAD)" = "$CORE_SHA"
+          git -C ../rust-fs-ext4 fetch --depth 1 ../../probe-source "$GITHUB_SHA"
+          git -C ../rust-fs-ext4 checkout --detach FETCH_HEAD
+          test "$(git -C ../rust-fs-ext4 rev-parse HEAD)" = "$GITHUB_SHA"
+
+          cp ../../probe-source/tests/c_smoke/winfsp_probe_link.rs src/winfsp_probe_link.rs
+          test "$(grep -c '^fn main() -> Result<()> {' src/main.rs)" -eq 1
+          sed -i '/^fn main() -> Result<()> {/a\    winfsp_probe_link::check_signatures();' src/main.rs
+          printf '\nmod winfsp_probe_link;\n' >> src/main.rs
+          git diff -- src/main.rs > "$evidence/adapter-main.patch"
+          sha256sum src/winfsp_probe_link.rs Cargo.lock > "$evidence/inputs.sha256"
+          {
+            printf 'Casefold ext4 %s\nAdapter %s\nShared core %s\n' "$GITHUB_SHA" "$ADAPTER_SHA" "$CORE_SHA"
+            for sibling in winfsp-fs-skeleton fs-windows-test-harness winfsp-rs; do
+              printf '%s %s\n' "$sibling" "$(git -C "../$sibling" rev-parse HEAD)"
+            done
+            printf 'Runner %s %s\nLLVM-MinGW release %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$LLVM_MINGW_VERSION"
+            rustc -Vv
+            cargo -V
+            x86_64-w64-mingw32-clang --version
+          } > "$evidence/source.txt"
+          cargo build --release --locked --bin ext4 \
+            --features mount,rust-fs-ext4/winfsp-copy-probe --target x86_64-pc-windows-gnullvm \
+            2>&1 | tee "$evidence/build.log"
+          git diff --exit-code -- Cargo.lock
+
+      - name: Record the Windows executable and WinFsp version
+        if: github.event_name == 'push'
+        shell: pwsh
+        working-directory: windows/ext4-win-driver
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-probe-build"
+          Copy-Item -LiteralPath 'target/x86_64-pc-windows-gnullvm/release/ext4.exe' -Destination "$evidence/ext4.exe"
+          $winfsp = Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin\winfsp-x64.dll'
+          $hash = (Get-FileHash -LiteralPath "$evidence/ext4.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ext4.exe" | Set-Content "$evidence/exe.sha256"
+          "WinFsp $((Get-Item -LiteralPath $winfsp).VersionInfo.ProductVersion)" >> "$evidence/source.txt"
+
+      - name: Retain the probe build evidence
+        if: always() && steps.probe-build.outcome != 'skipped' && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: winfsp-copy-probe-build
+          path: ${{ runner.temp }}/winfsp-probe-build/
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Download the audited Linux image
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -135,6 +200,7 @@ jobs:
             > "$(cygpath -u "$RUNNER_TEMP")/winfsp-probe-input.zip"
 
       - name: Exercise the selected WinFsp image lifecycle
+        if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 4
         shell: pwsh
         env:
