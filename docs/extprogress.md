@@ -12,13 +12,14 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · write the full payload through the reopened Windows probe handle.**
-Verify the exact-source [Windows create and reopen result](#windows-creates-and-reopens-the-empty-casefold-probe-file).
-Reuse the verified image and bound handle. Grow the reopened empty file
-to 5,123 bytes, verify the sparse extent, then write the reference payload
-at offset zero. Verify the original inode and generation, two data blocks
-and the exact bytes in the Linux VM after release. Keep public casefold
-write refusal. Stop after this one payload comparison.
+**Next `do next` · verify the timestamped Windows probe copy after explicit flush and release.**
+Verify the exact-source [Windows payload result](#windows-writes-the-full-payload-through-the-reopened-probe-file).
+Reuse the same image and bound handle. Set the verified modification time
+after the full write, preserve access time, explicitly flush, then finish.
+Use the pinned Linux harness to compare the cold file with the timestamped
+Linux reference. Check the stored name, inode, exact bytes and both
+timestamps. Keep public casefold write refusal. Stop after this one
+timestamped copy comparison.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -45,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The opt-in probe verified the complete copy, clean release and failed-flush recovery in Linux. In Windows, the scratch adapter linked the probe and passed exclusive admission and byte-identical release. It now checks creating one empty file and reopening by its case alias, with the released image checked in Linux. Exact-source comparison is pending at push. Writable WinFsp and hardware remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The opt-in probe verified the complete copy, clean release and failed-flush recovery in Linux. In Windows, the scratch adapter passed exclusive admission, byte-identical release and empty create followed by alias reopen. It now grows the reopened file and writes the full payload. Exact-source comparison is pending at push. Writable WinFsp and hardware remain open. |
 
 ## Route to a working card
 
@@ -174,6 +175,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows writes the full payload through the reopened probe file
+
+The scratch Windows adapter creates the destination and reopens its case
+alias. The checked resize produces a 5,123-byte sparse file with no data
+sectors and the same generation and extent root. The checked write fills
+it from offset zero and verifies its size, generation and 16 allocated
+sectors before finish.
+
+The pinned Linux VM independently creates and writes the same payload
+from the verified fixture. Its cold comparison verifies the alias,
+stored name, exact bytes, inode and two data blocks. It checks the
+generation against the Windows result and runs all five filesystem
+checker passes on both images. The empty-file and unchanged-image
+controls remain in the workflow. Exact-source comparison is pending
+at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-probe-windows-payload/`.
+
 ### Windows creates and reopens the empty casefold probe file
 
 The scratch adapter uses the same-run Linux fixture and creates a fresh
@@ -186,9 +204,10 @@ The pinned Linux harness opens the alias first on a fresh read-only mount
 and compares the report with the same-run Linux-created file. It checks the
 original spelling, one new inode, unchanged free blocks and all five
 filesystem checker passes. The comparison also checks the Windows-reported
-generation against the inode on disk. Exact-source comparison is pending
-at push. Local evidence is under
+generation against the inode on disk. The exact-source comparison passed
+for `3739634`. Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-probe-windows-create-reopen/`.
+[Windows and Linux VMs](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50952576207) · [Verified comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/50952576207/artifacts/17501799491)
 
 ### The Windows probe opens and releases the verified Linux image
 

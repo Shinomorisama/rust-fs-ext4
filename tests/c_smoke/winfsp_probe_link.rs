@@ -87,11 +87,18 @@ unsafe extern "C" fn flush(ctx: *mut c_void) -> i32 {
     i32::from(image.with_file(|file| file.sync_all()).is_err())
 }
 
+enum Mode {
+    OpenRelease,
+    CreateReopen,
+    WritePayload,
+}
+
 pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
     let mut args = std::env::args_os().skip(1);
-    let create = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("--casefold-probe-open-release") => false,
-        Some("--casefold-probe-create-reopen") => true,
+    let mode = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--casefold-probe-open-release") => Mode::OpenRelease,
+        Some("--casefold-probe-create-reopen") => Mode::CreateReopen,
+        Some("--casefold-probe-write-payload") => Mode::WritePayload,
         _ => return Ok(false),
     };
     anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
@@ -101,10 +108,10 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
             .ok_or_else(|| anyhow::anyhow!("missing runner temp directory"))?,
     );
     let fixture = root.join("winfsp-probe-fixture").join("fixture.img");
-    let output = if create {
-        "driver-probe-reopen.img"
-    } else {
-        "released.img"
+    let output = match mode {
+        Mode::OpenRelease => "released.img",
+        Mode::CreateReopen => "driver-probe-reopen.img",
+        Mode::WritePayload => "driver-copy-content.img",
     };
     let released = root.join("winfsp-probe-build").join(output);
     let metadata = fs::symlink_metadata(&fixture)?;
@@ -142,35 +149,57 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         matches!(probe.reopen(b"copy-probe.bin"), Err(Error::NotFound)),
         "expected the pre-create probe session"
     );
-    if create {
-        let (file, created) = probe.create()?;
-        let expected = file.inode();
-        drop(file);
-        let (reopened, attr) = probe.reopen(b"copy-probe.bin")?;
-        anyhow::ensure!(
-            reopened.inode() == expected
-                && expected.generation == Some(created.generation)
-                && attr.generation == created.generation,
-            "alternate spelling changed the inode or generation"
-        );
-        anyhow::ensure!(
-            attr.is_file()
-                && (attr.mode & 0o777, attr.size, attr.blocks, attr.links_count)
-                    == (0o644, 0, 0, 1),
-            "reopened probe is not the expected empty regular file"
-        );
-        probe.finish()?;
-        println!(
-            "{{\"inode\":{},\"generation\":{}}}",
-            expected.ino, attr.generation
-        );
-    } else {
+    if matches!(mode, Mode::OpenRelease) {
         probe.finish()?;
         anyhow::ensure!(
             fs::read(&released)? == original,
             "released image differs from the Linux fixture"
         );
         println!("Probe finished and released all {IMAGE_SIZE} bytes unchanged");
+        return Ok(true);
+    }
+
+    let (file, created) = probe.create()?;
+    let expected = file.inode();
+    drop(file);
+    let (reopened, attr) = probe.reopen(b"copy-probe.bin")?;
+    anyhow::ensure!(
+        reopened.inode() == expected
+            && expected.generation == Some(created.generation)
+            && attr.generation == created.generation,
+        "alternate spelling changed the inode or generation"
+    );
+    anyhow::ensure!(
+        attr.is_file()
+            && (attr.mode & 0o777, attr.size, attr.blocks, attr.links_count) == (0o644, 0, 0, 1),
+        "reopened probe is not the expected empty regular file"
+    );
+
+    if matches!(mode, Mode::WritePayload) {
+        let size = 5123;
+        let grown = probe.resize_empty(&reopened, size)?;
+        anyhow::ensure!(
+            (grown.size, grown.blocks, grown.generation) == (size, 0, attr.generation)
+                && grown.block == attr.block,
+            "resize changed the sparse file mapping or generation"
+        );
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+        let written = probe.write_sparse(&reopened, &payload)?;
+        anyhow::ensure!(
+            (written.size, written.blocks, written.generation) == (size, 16, attr.generation),
+            "write changed the generation, size or expected allocation"
+        );
+        probe.finish()?;
+        println!(
+            "{{\"inode\":{},\"generation\":{},\"sparse_size\":{},\"sparse_sectors\":{},\"size\":{},\"sectors\":{}}}",
+            expected.ino, written.generation, grown.size, grown.blocks, written.size, written.blocks
+        );
+    } else {
+        probe.finish()?;
+        println!(
+            "{{\"inode\":{},\"generation\":{}}}",
+            expected.ino, attr.generation
+        );
     }
     Ok(true)
 }

@@ -268,6 +268,18 @@ jobs:
           $hash = (Get-FileHash -LiteralPath "$evidence/driver-probe-reopen.img" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  driver-probe-reopen.img" | Set-Content "$evidence/create-reopen.sha256"
 
+      - name: Resize and write the reopened probe file
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-probe-build"
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          & "$evidence/ext4.exe" --casefold-probe-write-payload 2>&1 | Tee-Object "$evidence/write-payload.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath "$evidence/driver-copy-content.img" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  driver-copy-content.img" | Set-Content "$evidence/write-payload.sha256"
+
       - name: Retain the probe build evidence
         if: always() && steps.probe-build.outcome != 'skipped' && github.event_name == 'push'
         uses: actions/upload-artifact@v4
@@ -321,7 +333,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  check-probe-reopen:
+  check-probe-copy:
     needs: checked-image
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -350,8 +362,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Compare the Windows-created file on a cold Linux mount
-        id: compare-reopen
+      - name: Compare the empty and filled files on cold Linux mounts
+        id: compare-copy
         run: |
           set -euo pipefail
           fixture=tmp/strict-casefold-copy
@@ -361,11 +373,15 @@ jobs:
           cmp "$fixture/fixture.sha256" "$windows/fixture.sha256"
           (cd "$fixture" && sha256sum -c fixture.sha256)
           (cd "$windows" && tr -d '\r' < create-reopen.sha256 | sha256sum -c -)
+          (cd "$windows" && tr -d '\r' < write-payload.sha256 | sha256sum -c -)
           cp "$windows/driver-probe-reopen.img" "$fixture/driver-probe-reopen.img"
+          cp "$windows/driver-copy-content.img" "$fixture/driver-copy-content.img"
           cargo build --locked --example casefold_copy_reference
-          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" --probe-reopen \
-            2>&1 | tee "$fixture/reopen-compare.log"
-          (cd "$fixture" && sha256sum -c probe-reopen.sha256)
+          ../fs-linux-test-harness/scripts/vm.sh session bash -euo pipefail -c '
+            target/debug/examples/casefold_copy_reference --probe-reopen
+            target/debug/examples/casefold_copy_reference --copy-content
+          ' 2>&1 | tee "$fixture/windows-compare.log"
+          (cd "$fixture" && sha256sum -c probe-reopen.sha256 && sha256sum -c copy-content.sha256)
           python3 - "$fixture" "$windows" <<'PY'
           import json
           from pathlib import Path
@@ -373,40 +389,53 @@ jobs:
           import sys
 
           fixture, windows = map(Path, sys.argv[1:])
-          observed = json.loads((windows / "create-reopen.log").read_text(encoding="utf-8-sig"))
-          cold = json.loads((fixture / "driver-probe-reopen.json").read_text())
-          inode = observed["inode"]
-          assert inode == cold["inode"] == cold["alias_inode"]
-          # The comparator has already verified one group, 4 KiB blocks and 256-byte inodes.
-          with (fixture / "driver-probe-reopen.img").open("rb") as image:
-              image.seek(4096)
-              group = image.read(64)
-              low = struct.unpack_from("<I", group, 0x08)[0]
-              high = struct.unpack_from("<I", group, 0x28)[0]
-              image.seek((high << 32 | low) * 4096 + (inode - 1) * 256 + 0x64)
-              assert struct.unpack("<I", image.read(4))[0] == observed["generation"]
-          (fixture / "windows-identity.json").write_text(json.dumps(observed) + "\n")
+          for operation, phase in [
+              ("create-reopen", "driver-probe-reopen"),
+              ("write-payload", "driver-copy-content"),
+          ]:
+              observed = json.loads((windows / f"{operation}.log").read_text(encoding="utf-8-sig"))
+              cold = json.loads((fixture / f"{phase}.json").read_text())
+              inode = observed["inode"]
+              assert inode == cold["inode"] == cold["alias_inode"]
+              if operation == "write-payload":
+                  assert (observed["sparse_size"], observed["sparse_sectors"]) == (5123, 0)
+                  assert (observed["size"], observed["sectors"]) == (cold["size"], cold["sectors"]) == (5123, 16)
+              # The comparator has already verified one group, 4 KiB blocks and 256-byte inodes.
+              with (fixture / f"{phase}.img").open("rb") as image:
+                  image.seek(4096)
+                  group = image.read(64)
+                  low = struct.unpack_from("<I", group, 0x08)[0]
+                  high = struct.unpack_from("<I", group, 0x28)[0]
+                  image.seek((high << 32 | low) * 4096 + (inode - 1) * 256 + 0x64)
+                  assert struct.unpack("<I", image.read(4))[0] == observed["generation"]
+              (fixture / f"windows-{operation}.json").write_text(json.dumps(observed) + "\n")
           PY
       - name: Verify comparison VM shutdown
-        if: always() && steps.compare-reopen.outcome != 'skipped'
+        if: always() && steps.compare-copy.outcome != 'skipped'
         run: |
           set -euo pipefail
           status=0
-          chore vm:status > tmp/strict-casefold-copy/reopen-vm-status.log 2>&1 || status=$?
+          chore vm:status > tmp/strict-casefold-copy/windows-vm-status.log 2>&1 || status=$?
           test "$status" -eq 1
-          grep -Fxq 'vm: rust-fs-ext4 is not running (stopped)' tmp/strict-casefold-copy/reopen-vm-status.log
+          grep -Fxq 'vm: rust-fs-ext4 is not running (stopped)' tmp/strict-casefold-copy/windows-vm-status.log
       - uses: actions/upload-artifact@v4
         with:
-          name: winfsp-copy-probe-reopen
+          name: winfsp-copy-probe-comparison
           path: |
             tmp/strict-casefold-copy/source-commit.txt
             tmp/strict-casefold-copy/empty.json
             tmp/strict-casefold-copy/driver-probe-reopen.json
             tmp/strict-casefold-copy/driver-probe-reopen.e2fsck.txt
             tmp/strict-casefold-copy/probe-reopen.sha256
-            tmp/strict-casefold-copy/windows-identity.json
-            tmp/strict-casefold-copy/reopen-compare.log
-            tmp/strict-casefold-copy/reopen-vm-status.log
+            tmp/strict-casefold-copy/driver-copy-content.json
+            tmp/strict-casefold-copy/driver-copy-content.e2fsck.txt
+            tmp/strict-casefold-copy/linux-copy-content.json
+            tmp/strict-casefold-copy/linux-copy-content.e2fsck.txt
+            tmp/strict-casefold-copy/copy-content.sha256
+            tmp/strict-casefold-copy/windows-create-reopen.json
+            tmp/strict-casefold-copy/windows-write-payload.json
+            tmp/strict-casefold-copy/windows-compare.log
+            tmp/strict-casefold-copy/windows-vm-status.log
           if-no-files-found: error
           retention-days: 30
 
