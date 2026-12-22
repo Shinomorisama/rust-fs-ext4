@@ -2,6 +2,7 @@
 
 use super::Probe;
 use anyhow::{Context as _, Result};
+use fs_ext4::Superblock;
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -13,7 +14,7 @@ use widestring::U16CStr;
 use windows::Win32::Foundation::{STATUS_IO_DEVICE_ERROR, STATUS_OBJECT_NAME_NOT_FOUND};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, FILE_FLAG_BACKUP_SEMANTICS};
-use winfsp::filesystem::{FileInfo, FileSecurity, FileSystemContext, OpenFileInfo};
+use winfsp::filesystem::{FileInfo, FileSecurity, FileSystemContext, OpenFileInfo, VolumeInfo};
 use winfsp::host::{FileSystemHost, FineGuard, VolumeParams};
 use winfsp::Result as FspResult;
 use winfsp_sys::FILE_ACCESS_RIGHTS;
@@ -24,6 +25,8 @@ const DRIVE_MASK: u32 = 1 << (b'X' - b'A');
 struct Context {
     probe: Arc<Probe>,
     queried: Arc<AtomicU8>,
+    total_size: u64,
+    free_size: u64,
 }
 
 impl Context {
@@ -50,6 +53,13 @@ impl Context {
 
 impl FileSystemContext for Context {
     type FileContext = FileInfo;
+
+    fn get_volume_info(&self, info: &mut VolumeInfo) -> FspResult<()> {
+        info.total_size = self.total_size;
+        info.free_size = self.free_size;
+        info.set_volume_label("ext4");
+        Ok(())
+    }
 
     fn get_security_by_name(
         &self,
@@ -93,7 +103,7 @@ fn drive_present() -> io::Result<bool> {
     Ok(drives & DRIVE_MASK != 0)
 }
 
-pub(super) fn check_lifecycle(probe: Probe) -> Result<Probe> {
+pub(super) fn check_lifecycle(probe: Probe, fixture: &Superblock) -> Result<Probe> {
     anyhow::ensure!(
         !drive_present()?,
         "WinFsp probe mount point X: is already in use"
@@ -101,6 +111,7 @@ pub(super) fn check_lifecycle(probe: Probe) -> Result<Probe> {
     let _init = winfsp::winfsp_init().map_err(|e| anyhow::anyhow!("initialize WinFsp: {e}"))?;
     let probe = Arc::new(probe);
     let queried = Arc::new(AtomicU8::new(0));
+    let block_size = u64::from(fixture.block_size());
     let mut params = VolumeParams::new();
     params
         .sector_size(4096)
@@ -116,6 +127,8 @@ pub(super) fn check_lifecycle(probe: Probe) -> Result<Probe> {
         Context {
             probe: Arc::clone(&probe),
             queried: Arc::clone(&queried),
+            total_size: fixture.blocks_count * block_size,
+            free_size: fixture.free_blocks_count * block_size,
         },
     )
     .map_err(|e| anyhow::anyhow!("create WinFsp probe host: {e}"))?;
@@ -151,7 +164,10 @@ fn check_mounted_paths() -> Result<()> {
             .open(&path)
             .with_context(|| format!("open WinFsp directory {}", path.display()))?;
         anyhow::ensure!(
-            directory.metadata()?.is_dir(),
+            directory
+                .metadata()
+                .with_context(|| format!("query WinFsp directory {}", path.display()))?
+                .is_dir(),
             "{} is not a directory",
             path.display()
         );

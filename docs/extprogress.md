@@ -181,7 +181,10 @@ The scratch adapter hands the verified exclusive image session to a
 read-only WinFsp host. The host supplies metadata for the root and the
 fixed `fold_small` directory through the checked session. The Windows
 test opens both directory handles on drive `X:` and checks that a path
-outside the probe view is refused.
+outside the probe view is refused. The first Windows run returned
+`ERROR_INVALID_FUNCTION` during directory metadata readback. The host now
+answers volume-information queries using the verified fixture's allocation
+data.
 
 The adapter stops and drops the host before consuming the session.
 It checks that the drive is gone, then finishes and verifies that every

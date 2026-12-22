@@ -192,7 +192,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
     );
     #[cfg(windows)]
     if matches!(mode, Mode::HostLifecycle) {
-        host::check_lifecycle(probe)?.finish()?;
+        let fixture_superblock = fs_ext4::Superblock::parse(original[1024..2048].to_vec())?;
+        host::check_lifecycle(probe, &fixture_superblock)?.finish()?;
         anyhow::ensure!(
             fs::read(&released)? == original,
             "host-released image differs from the Linux fixture"
