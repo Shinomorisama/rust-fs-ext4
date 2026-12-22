@@ -728,6 +728,19 @@ fn winfsp_copy_probe_check(step: WinFspProbeStep) {
     let mut session = mount(&device).unwrap();
     let mut other = mount(&other_device).unwrap();
     assert_eq!(Arc::strong_count(&device), 2);
+    if matches!(step, WinFspProbeStep::Create) {
+        let before = device.counts();
+        let (root, root_attr) = session.stat_directory(b"/").unwrap();
+        let (parent, parent_attr) = session.stat_directory(b"/fold_small").unwrap();
+        assert!(root_attr.is_dir() && parent_attr.is_dir());
+        assert_eq!(root, InodeRef::new(2, root_attr.generation));
+        assert_eq!(parent, InodeRef::new(13, parent_attr.generation));
+        assert!(matches!(
+            session.stat_directory(b"/fold_large"),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(device.counts()[1..3], before[1..3]);
+    }
     let before_create = device.counts();
     assert!(matches!(
         session.reopen(b"copy-probe.bin"),

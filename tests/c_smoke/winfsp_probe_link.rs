@@ -12,6 +12,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
+#[path = "winfsp_probe_host.rs"]
+mod host;
+
 type Probe = WinFspCopyProbe<Image>;
 type Opened = (WinFspProbeFile, Inode);
 
@@ -21,6 +25,7 @@ pub(crate) fn check_signatures() {
     let reopen: fn(&Probe, &[u8]) -> Result<Opened> = Probe::reopen;
     let inode: fn(&WinFspProbeFile) -> InodeRef = WinFspProbeFile::inode;
     let stat: fn(&Probe, &WinFspProbeFile) -> Result<Inode> = Probe::stat;
+    let stat_directory: fn(&Probe, &[u8]) -> Result<(InodeRef, Inode)> = Probe::stat_directory;
     let resize: fn(&Probe, &WinFspProbeFile, u64) -> Result<Inode> = Probe::resize_empty;
     let write: fn(&Probe, &WinFspProbeFile, &[u8]) -> Result<Inode> = Probe::write_sparse;
     let set_mtime: fn(&Probe, &WinFspProbeFile, i64, u32) -> Result<Inode> = Probe::set_mtime;
@@ -29,7 +34,17 @@ pub(crate) fn check_signatures() {
 
     // Keep the function references in the executable without opening an image.
     black_box((
-        mount, create, reopen, inode, stat, resize, write, set_mtime, flush, finish,
+        mount,
+        create,
+        reopen,
+        inode,
+        stat,
+        stat_directory,
+        resize,
+        write,
+        set_mtime,
+        flush,
+        finish,
     ));
 }
 
@@ -104,6 +119,8 @@ enum Mode {
     CreateReopen,
     WritePayload,
     TimestampedCopy,
+    #[cfg(windows)]
+    HostLifecycle,
 }
 
 pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
@@ -113,6 +130,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Some("--casefold-probe-create-reopen") => Mode::CreateReopen,
         Some("--casefold-probe-write-payload") => Mode::WritePayload,
         Some("--casefold-probe-timestamp-flush") => Mode::TimestampedCopy,
+        #[cfg(windows)]
+        Some("--casefold-probe-host-lifecycle") => Mode::HostLifecycle,
         _ => return Ok(false),
     };
     anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
@@ -127,6 +146,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Mode::CreateReopen => "driver-probe-reopen.img",
         Mode::WritePayload => "driver-copy-content.img",
         Mode::TimestampedCopy => "driver-copy-timestamp.img",
+        #[cfg(windows)]
+        Mode::HostLifecycle => "host-released.img",
     };
     let released = root.join("winfsp-probe-build").join(output);
     let metadata = fs::symlink_metadata(&fixture)?;
@@ -169,6 +190,16 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         matches!(probe.reopen(b"copy-probe.bin"), Err(Error::NotFound)),
         "expected the pre-create probe session"
     );
+    #[cfg(windows)]
+    if matches!(mode, Mode::HostLifecycle) {
+        host::check_lifecycle(probe)?.finish()?;
+        anyhow::ensure!(
+            fs::read(&released)? == original,
+            "host-released image differs from the Linux fixture"
+        );
+        println!("Private WinFsp host released X: and all {IMAGE_SIZE} bytes unchanged");
+        return Ok(true);
+    }
     if matches!(mode, Mode::OpenRelease) {
         probe.finish()?;
         anyhow::ensure!(

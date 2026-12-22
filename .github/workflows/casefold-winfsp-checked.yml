@@ -7,6 +7,7 @@ on:
       - .github/workflows/casefold-winfsp-checked.yml
       - tests/c_smoke/winfsp_checked.py
       - tests/c_smoke/winfsp_probe_link.rs
+      - tests/c_smoke/winfsp_probe_host.rs
   workflow_dispatch:
     inputs:
       adapter_patch:
@@ -189,11 +190,12 @@ jobs:
           test "$(git -C ../rust-fs-ext4 rev-parse HEAD)" = "$GITHUB_SHA"
 
           cp ../../probe-source/tests/c_smoke/winfsp_probe_link.rs src/winfsp_probe_link.rs
+          cp ../../probe-source/tests/c_smoke/winfsp_probe_host.rs src/winfsp_probe_host.rs
           test "$(grep -c '^fn main() -> Result<()> {' src/main.rs)" -eq 1
           sed -i '/^fn main() -> Result<()> {/a\    winfsp_probe_link::check_signatures();\n    if winfsp_probe_link::run_if_requested()? { return Ok(()); }' src/main.rs
           printf '\nmod winfsp_probe_link;\n' >> src/main.rs
           git diff -- src/main.rs > "$evidence/adapter-main.patch"
-          sha256sum src/winfsp_probe_link.rs Cargo.lock > "$evidence/inputs.sha256"
+          sha256sum src/winfsp_probe_link.rs src/winfsp_probe_host.rs Cargo.lock > "$evidence/inputs.sha256"
           {
             printf 'Casefold ext4 %s\nAdapter %s\nShared core %s\n' "$GITHUB_SHA" "$ADAPTER_SHA" "$CORE_SHA"
             for sibling in winfsp-fs-skeleton fs-windows-test-harness winfsp-rs; do
@@ -255,6 +257,20 @@ jobs:
           $after = (Get-FileHash -LiteralPath "$evidence/released.img" -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($after -cne $expectedHash) { throw 'Released image digest mismatch' }
           "$after  released.img" | Set-Content "$evidence/released.sha256"
+
+      - name: Mount and release the private WinFsp host
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-probe-build"
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          & "$evidence/ext4.exe" --casefold-probe-host-lifecycle 2>&1 | Tee-Object "$evidence/host-lifecycle.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $before = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/winfsp-probe-fixture/fixture.img" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $after = (Get-FileHash -LiteralPath "$evidence/host-released.img" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($after -cne $before) { throw 'Host-released image digest mismatch' }
+          "$after  host-released.img" | Set-Content "$evidence/host-release.sha256"
 
       - name: Create and reopen the empty probe file
         if: github.event_name == 'push'
@@ -387,6 +403,8 @@ jobs:
           tr -d '\r' < "$windows/source.txt" | grep -Fx "Casefold ext4 $GITHUB_SHA"
           cmp "$fixture/fixture.sha256" "$windows/fixture.sha256"
           (cd "$fixture" && sha256sum -c fixture.sha256)
+          (cd "$windows" && tr -d '\r' < host-release.sha256 | sha256sum -c -)
+          cmp "$fixture/fixture.img" "$windows/host-released.img"
           (cd "$windows" && tr -d '\r' < create-reopen.sha256 | sha256sum -c -)
           (cd "$windows" && tr -d '\r' < write-payload.sha256 | sha256sum -c -)
           (cd "$windows" && tr -d '\r' < timestamp-copy.sha256 | sha256sum -c -)

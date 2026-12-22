@@ -203,6 +203,21 @@ impl<T: Send + Sync> WinFspCopyProbe<T> {
         }
     }
 
+    /// Read the attributes of the root or the fixed probe parent.
+    pub fn stat_directory(&self, path: &[u8]) -> Result<(InodeRef, Inode)> {
+        let inode = match path {
+            b"/" => InodeRef::any(crate::path::EXT4_ROOT_INODE),
+            b"/fold_small" => self.session.parent,
+            _ => return Err(Error::NotFound),
+        };
+        let _context = self.session.fs.chmod_operation()?;
+        let attr = self.session.fs.stat_ino(inode)?;
+        if !attr.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        Ok((InodeRef::new(inode.ino, attr.generation), attr))
+    }
+
     /// Read attributes only for a file created by this session.
     pub fn stat(&self, file: &WinFspProbeFile) -> Result<Inode> {
         let bound = self.bound_file(file)?;
