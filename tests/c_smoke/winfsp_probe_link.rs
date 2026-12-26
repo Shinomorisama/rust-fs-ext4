@@ -49,6 +49,12 @@ pub(crate) fn check_signatures() {
 }
 
 const IMAGE_SIZE: u64 = 64 * 1024 * 1024;
+const COPY_SIZE: u64 = 5123;
+const COPY_MTIME: (i64, u32) = (1_700_000_123, 456_789_100);
+
+fn copy_payload() -> Vec<u8> {
+    (0..COPY_SIZE).map(|i| ((i * 29 + 7) % 256) as u8).collect()
+}
 
 #[derive(Default)]
 struct IoCounts {
@@ -121,6 +127,8 @@ enum Mode {
     TimestampedCopy,
     #[cfg(windows)]
     HostLifecycle,
+    #[cfg(windows)]
+    HostCopy,
 }
 
 pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
@@ -132,6 +140,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Some("--casefold-probe-timestamp-flush") => Mode::TimestampedCopy,
         #[cfg(windows)]
         Some("--casefold-probe-host-lifecycle") => Mode::HostLifecycle,
+        #[cfg(windows)]
+        Some("--casefold-probe-host-copy") => Mode::HostCopy,
         _ => return Ok(false),
     };
     anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
@@ -148,6 +158,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Mode::TimestampedCopy => "driver-copy-timestamp.img",
         #[cfg(windows)]
         Mode::HostLifecycle => "host-released.img",
+        #[cfg(windows)]
+        Mode::HostCopy => "host-copy.img",
     };
     let released = root.join("winfsp-probe-build").join(output);
     let metadata = fs::symlink_metadata(&fixture)?;
@@ -201,6 +213,12 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         println!("Private WinFsp host released X: and all {IMAGE_SIZE} bytes unchanged");
         return Ok(true);
     }
+    #[cfg(windows)]
+    if matches!(mode, Mode::HostCopy) {
+        let fixture_superblock = fs_ext4::Superblock::parse(original[1024..2048].to_vec())?;
+        host::check_copy(probe, &fixture_superblock, &counts, &released)?;
+        return Ok(true);
+    }
     if matches!(mode, Mode::OpenRelease) {
         probe.finish()?;
         anyhow::ensure!(
@@ -228,21 +246,21 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
     );
 
     if matches!(mode, Mode::WritePayload | Mode::TimestampedCopy) {
-        let size = 5123;
+        let size = COPY_SIZE;
         let grown = probe.resize_empty(&reopened, size)?;
         anyhow::ensure!(
             (grown.size, grown.blocks, grown.generation) == (size, 0, attr.generation)
                 && grown.block == attr.block,
             "resize changed the sparse file mapping or generation"
         );
-        let payload: Vec<u8> = (0..size).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+        let payload = copy_payload();
         let written = probe.write_sparse(&reopened, &payload)?;
         anyhow::ensure!(
             (written.size, written.blocks, written.generation) == (size, 16, attr.generation),
             "write changed the generation, size or expected allocation"
         );
         if matches!(mode, Mode::TimestampedCopy) {
-            let (seconds, nanos) = (1_700_000_123, 456_789_100);
+            let (seconds, nanos) = COPY_MTIME;
             let updated = probe.set_mtime(&reopened, seconds, nanos)?;
             anyhow::ensure!(
                 (updated.mtime, updated.mtime_nsec) == (seconds, nanos)

@@ -1,62 +1,152 @@
-//! Windows-facing directory view of the private copy session.
+//! WinFsp callbacks for the disposable checked copy image.
 
-use super::Probe;
+use super::{copy_payload, IoCounts, Probe, COPY_MTIME, COPY_SIZE};
 use anyhow::{Context as _, Result};
-use fs_ext4::Superblock;
+use fs_ext4::fs::WinFspProbeFile;
+use fs_ext4::inode::Inode;
+use fs_ext4::{Error, InodeRef, Superblock};
 use std::ffi::c_void;
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs::{self, FileTimes, OpenOptions};
+use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, UNIX_EPOCH};
 use widestring::U16CStr;
-use windows::Win32::Foundation::{STATUS_IO_DEVICE_ERROR, STATUS_OBJECT_NAME_NOT_FOUND};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::Foundation::{
+    STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR,
+    STATUS_MEDIA_WRITE_PROTECTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+};
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, FILE_FLAG_BACKUP_SEMANTICS};
 use winfsp::filesystem::{FileInfo, FileSecurity, FileSystemContext, OpenFileInfo, VolumeInfo};
 use winfsp::host::{FileSystemHost, FineGuard, VolumeParams};
-use winfsp::Result as FspResult;
-use winfsp_sys::FILE_ACCESS_RIGHTS;
+use winfsp::{FspError, Result as FspResult};
+use winfsp_fs_skeleton::translate::{filetime_to_unix, unix_to_filetime};
+use winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
 
 const MOUNT_POINT: &str = "X:";
 const DRIVE_MASK: u32 = 1 << (b'X' - b'A');
+const PARENT: &str = "\\fold_small\\";
+const STORED: &str = "Copy-Probe.bin";
+const ALIAS: &str = "copy-probe.bin";
+const DIRECTORY_FILE: u32 = 0x0001;
+const DELETE_ON_CLOSE: u32 = 0x1000;
+const DELETE_ACCESS: u32 = 0x10000;
+
+#[derive(Default)]
+struct Observations {
+    directories: u8,
+    created: Option<InodeRef>,
+    reopened: Option<InodeRef>,
+    sparse_sectors: Option<u64>,
+    written_sectors: u64,
+    atime_ns: Option<i128>,
+}
+
+struct Session {
+    probe: Probe,
+    observed: Observations,
+}
 
 struct Context {
-    probe: Arc<Probe>,
-    queried: Arc<AtomicU8>,
+    session: Arc<Mutex<Session>>,
+    writable: bool,
     total_size: u64,
     free_size: u64,
 }
 
-impl Context {
-    fn directory(&self, name: &U16CStr) -> FspResult<FileInfo> {
-        let (path, flag) = match name.to_string_lossy().as_str() {
+enum Handle {
+    Directory(FileInfo),
+    File(WinFspProbeFile),
+}
+
+fn probe_error(error: Error) -> FspError {
+    match error {
+        Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND.into(),
+        Error::AlreadyExists => STATUS_OBJECT_NAME_COLLISION.into(),
+        Error::ReadOnly => STATUS_MEDIA_WRITE_PROTECTED.into(),
+        Error::InvalidArgument(_) | Error::Unsupported(_) => STATUS_INVALID_PARAMETER.into(),
+        _ => STATUS_IO_DEVICE_ERROR.into(),
+    }
+}
+
+fn file_info(inode: InodeRef, attr: &Inode) -> FileInfo {
+    FileInfo {
+        file_attributes: if attr.is_dir() {
+            FILE_ATTRIBUTE_DIRECTORY.0
+        } else {
+            FILE_ATTRIBUTE_NORMAL.0
+        },
+        allocation_size: attr.blocks * 512,
+        file_size: attr.size,
+        creation_time: unix_to_filetime(attr.crtime, attr.crtime_nsec),
+        last_access_time: unix_to_filetime(attr.atime, attr.atime_nsec),
+        last_write_time: unix_to_filetime(attr.mtime, attr.mtime_nsec),
+        change_time: unix_to_filetime(attr.ctime, attr.ctime_nsec),
+        index_number: u64::from(inode.ino),
+        ..FileInfo::default()
+    }
+}
+
+fn file_name(path: &str) -> FspResult<&str> {
+    path.strip_prefix(PARENT)
+        .filter(|name| name.eq_ignore_ascii_case(STORED))
+        .ok_or_else(|| STATUS_OBJECT_NAME_NOT_FOUND.into())
+}
+
+fn check_open_options(options: u32, access: FILE_ACCESS_RIGHTS) -> FspResult<()> {
+    if options & DELETE_ON_CLOSE != 0 || access & DELETE_ACCESS != 0 {
+        return Err(STATUS_ACCESS_DENIED.into());
+    }
+    Ok(())
+}
+
+impl Session {
+    fn directory(&mut self, name: &str) -> FspResult<Option<FileInfo>> {
+        let (path, flag) = match name {
             "" | "\\" => (b"/".as_slice(), 1),
             "\\fold_small" => (b"/fold_small".as_slice(), 2),
-            _ => return Err(STATUS_OBJECT_NAME_NOT_FOUND.into()),
+            _ => return Ok(None),
         };
-        let (inode, attr) = self
-            .probe
-            .stat_directory(path)
-            .map_err(|_| STATUS_IO_DEVICE_ERROR)?;
-        self.queried.fetch_or(flag, Relaxed);
-        Ok(FileInfo {
-            file_attributes: FILE_ATTRIBUTE_DIRECTORY.0,
-            allocation_size: attr.blocks * 512,
-            file_size: attr.size,
-            index_number: u64::from(inode.ino),
-            ..FileInfo::default()
-        })
+        let (inode, attr) = self.probe.stat_directory(path).map_err(probe_error)?;
+        self.observed.directories |= flag;
+        Ok(Some(file_info(inode, &attr)))
+    }
+}
+
+impl Context {
+    fn session(&self) -> FspResult<MutexGuard<'_, Session>> {
+        self.session
+            .lock()
+            .map_err(|_| STATUS_IO_DEVICE_ERROR.into())
+    }
+
+    fn require_write(&self) -> FspResult<()> {
+        if !self.writable {
+            return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
+        }
+        Ok(())
+    }
+
+    fn writable_file<'a>(&self, handle: &'a Handle) -> FspResult<&'a WinFspProbeFile> {
+        self.require_write()?;
+        match handle {
+            Handle::File(file) => Ok(file),
+            Handle::Directory(_) => Err(STATUS_ACCESS_DENIED.into()),
+        }
     }
 }
 
 impl FileSystemContext for Context {
-    type FileContext = FileInfo;
+    type FileContext = Handle;
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> FspResult<()> {
         info.total_size = self.total_size;
-        info.free_size = self.free_size;
+        info.free_size = self.free_size - self.session()?.observed.written_sectors * 512;
         info.set_volume_label("ext4");
         Ok(())
     }
@@ -67,31 +157,186 @@ impl FileSystemContext for Context {
         _descriptor: Option<&mut [c_void]>,
         _reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> FspResult<FileSecurity> {
+        let name = name.to_string_lossy();
+        let mut session = self.session()?;
+        let attributes = if let Some(info) = session.directory(&name)? {
+            info.file_attributes
+        } else {
+            let name = file_name(&name)?;
+            session.probe.reopen(name.as_bytes()).map_err(probe_error)?;
+            FILE_ATTRIBUTE_NORMAL.0
+        };
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: 0,
-            attributes: self.directory(name)?.file_attributes,
+            attributes,
         })
     }
 
     fn open(
         &self,
         name: &U16CStr,
-        _create_options: u32,
-        _granted_access: FILE_ACCESS_RIGHTS,
+        options: u32,
+        access: FILE_ACCESS_RIGHTS,
         info: &mut OpenFileInfo,
-    ) -> FspResult<Self::FileContext> {
-        let metadata = self.directory(name)?;
-        *info.as_mut() = metadata.clone();
-        Ok(metadata)
+    ) -> FspResult<Handle> {
+        check_open_options(options, access)?;
+        let name = name.to_string_lossy();
+        let mut session = self.session()?;
+        if let Some(metadata) = session.directory(&name)? {
+            *info.as_mut() = metadata.clone();
+            return Ok(Handle::Directory(metadata));
+        }
+        let name = file_name(&name)?;
+        if options & DIRECTORY_FILE != 0 {
+            return Err(STATUS_INVALID_PARAMETER.into());
+        }
+        let (file, attr) = session.probe.reopen(name.as_bytes()).map_err(probe_error)?;
+        if name == ALIAS {
+            session.observed.reopened = Some(file.inode());
+        }
+        *info.as_mut() = file_info(file.inode(), &attr);
+        Ok(Handle::File(file))
     }
 
-    fn get_file_info(&self, context: &Self::FileContext, info: &mut FileInfo) -> FspResult<()> {
-        *info = context.clone();
+    fn create(
+        &self,
+        path: &U16CStr,
+        options: u32,
+        access: FILE_ACCESS_RIGHTS,
+        attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        _descriptor: Option<&[c_void]>,
+        allocation: u64,
+        extra: Option<&[u8]>,
+        reparse: bool,
+        info: &mut OpenFileInfo,
+    ) -> FspResult<Handle> {
+        self.require_write()?;
+        check_open_options(options, access)?;
+        if options & DIRECTORY_FILE != 0
+            || allocation != 0
+            || extra.is_some_and(|data| !data.is_empty())
+            || reparse
+            || attributes & !(FILE_ATTRIBUTE_NORMAL.0 | FILE_ATTRIBUTE_ARCHIVE.0) != 0
+        {
+            return Err(STATUS_INVALID_PARAMETER.into());
+        }
+        let path = path.to_string_lossy();
+        let name = file_name(&path)?;
+        if name != STORED {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
+        }
+        let mut session = self.session()?;
+        let (file, attr) = session.probe.create().map_err(probe_error)?;
+        session.observed.created = Some(file.inode());
+        *info.as_mut() = file_info(file.inode(), &attr);
+        Ok(Handle::File(file))
+    }
+
+    fn get_file_info(&self, handle: &Handle, info: &mut FileInfo) -> FspResult<()> {
+        *info = match handle {
+            Handle::Directory(directory) => directory.clone(),
+            Handle::File(file) => {
+                let attr = self.session()?.probe.stat(file).map_err(probe_error)?;
+                file_info(file.inode(), &attr)
+            }
+        };
         Ok(())
     }
 
-    fn close(&self, _context: Self::FileContext) {}
+    fn set_file_size(
+        &self,
+        handle: &Handle,
+        size: u64,
+        allocation: bool,
+        info: &mut FileInfo,
+    ) -> FspResult<()> {
+        let file = self.writable_file(handle)?;
+        if allocation || size != COPY_SIZE {
+            return Err(STATUS_INVALID_PARAMETER.into());
+        }
+        let mut session = self.session()?;
+        let attr = session
+            .probe
+            .resize_empty(file, size)
+            .map_err(probe_error)?;
+        session.observed.sparse_sectors = Some(attr.blocks);
+        *info = file_info(file.inode(), &attr);
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        handle: &Handle,
+        data: &[u8],
+        offset: u64,
+        append: bool,
+        constrained: bool,
+        info: &mut FileInfo,
+    ) -> FspResult<u32> {
+        let file = self.writable_file(handle)?;
+        if offset != 0 || append || constrained || data.len() as u64 != COPY_SIZE {
+            return Err(STATUS_INVALID_PARAMETER.into());
+        }
+        let mut session = self.session()?;
+        let attr = session
+            .probe
+            .write_sparse(file, data)
+            .map_err(probe_error)?;
+        session.observed.written_sectors = attr.blocks;
+        *info = file_info(file.inode(), &attr);
+        Ok(data.len() as u32)
+    }
+
+    fn set_basic_info(
+        &self,
+        handle: &Handle,
+        attributes: u32,
+        creation_time: u64,
+        access_time: u64,
+        write_time: u64,
+        change_time: u64,
+        info: &mut FileInfo,
+    ) -> FspResult<()> {
+        let file = self.writable_file(handle)?;
+        if !matches!(attributes, 0 | u32::MAX)
+            || creation_time != 0
+            || access_time != 0
+            || change_time != 0
+        {
+            return Err(STATUS_INVALID_PARAMETER.into());
+        }
+        let mut session = self.session()?;
+        let before = session.probe.stat(file).map_err(probe_error)?;
+        let Some(time) = filetime_to_unix(write_time) else {
+            *info = file_info(file.inode(), &before);
+            return Ok(());
+        };
+        let after = session
+            .probe
+            .set_mtime(file, time.secs, time.nsec)
+            .map_err(probe_error)?;
+        if (after.atime, after.atime_nsec) != (before.atime, before.atime_nsec) {
+            return Err(STATUS_IO_DEVICE_ERROR.into());
+        }
+        session.observed.atime_ns =
+            Some(i128::from(before.atime) * 1_000_000_000 + i128::from(before.atime_nsec));
+        *info = file_info(file.inode(), &after);
+        Ok(())
+    }
+
+    fn flush(&self, handle: Option<&Handle>, info: &mut FileInfo) -> FspResult<()> {
+        self.require_write()?;
+        let session = self.session()?;
+        session.probe.flush().map_err(probe_error)?;
+        if let Some(Handle::File(file)) = handle {
+            let attr = session.probe.stat(file).map_err(probe_error)?;
+            *info = file_info(file.inode(), &attr);
+        }
+        Ok(())
+    }
+
+    fn close(&self, _context: Handle) {}
 }
 
 fn drive_present() -> io::Result<bool> {
@@ -103,30 +348,33 @@ fn drive_present() -> io::Result<bool> {
     Ok(drives & DRIVE_MASK != 0)
 }
 
-pub(super) fn check_lifecycle(probe: Probe, fixture: &Superblock) -> Result<Probe> {
+fn serve(probe: Probe, fixture: &Superblock, copy: Option<&IoCounts>) -> Result<Session> {
     anyhow::ensure!(
         !drive_present()?,
         "WinFsp probe mount point X: is already in use"
     );
     let _init = winfsp::winfsp_init().map_err(|e| anyhow::anyhow!("initialize WinFsp: {e}"))?;
-    let probe = Arc::new(probe);
-    let queried = Arc::new(AtomicU8::new(0));
+    let session = Arc::new(Mutex::new(Session {
+        probe,
+        observed: Observations::default(),
+    }));
     let block_size = u64::from(fixture.block_size());
     let mut params = VolumeParams::new();
     params
         .sector_size(4096)
         .sectors_per_allocation_unit(1)
         .max_component_length(255)
+        .file_info_timeout(0)
         .case_sensitive_search(true)
         .case_preserved_names(true)
         .unicode_on_disk(true)
-        .read_only_volume(true)
+        .read_only_volume(copy.is_none())
         .filesystem_name("ext4");
     let mut host = FileSystemHost::<_, FineGuard>::new(
         params,
         Context {
-            probe: Arc::clone(&probe),
-            queried: Arc::clone(&queried),
+            session: Arc::clone(&session),
+            writable: copy.is_some(),
             total_size: fixture.blocks_count * block_size,
             free_size: fixture.free_blocks_count * block_size,
         },
@@ -138,7 +386,13 @@ pub(super) fn check_lifecycle(probe: Probe, fixture: &Superblock) -> Result<Prob
         .start()
         .map_err(|e| anyhow::anyhow!("start WinFsp probe host: {e}"))
         .and_then(|()| {
-            let paths = check_mounted_paths();
+            let paths = check_mounted_paths().and_then(|()| {
+                if let Some(counts) = copy {
+                    copy_through_windows(counts)
+                } else {
+                    Ok(())
+                }
+            });
             host.stop();
             paths
         });
@@ -146,12 +400,64 @@ pub(super) fn check_lifecycle(probe: Probe, fixture: &Superblock) -> Result<Prob
     drop(host);
     anyhow::ensure!(!drive_present()?, "WinFsp probe drive is still mounted");
     observed?;
+    let session = Arc::try_unwrap(session)
+        .map_err(|_| anyhow::anyhow!("WinFsp host retained the probe session"))?
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("WinFsp probe lock poisoned"))?;
     anyhow::ensure!(
-        queried.load(Relaxed) == 3,
+        session.observed.directories == 3,
         "Windows did not query both probe directories"
     );
+    Ok(session)
+}
+
+pub(super) fn check_lifecycle(probe: Probe, fixture: &Superblock) -> Result<Probe> {
+    let session = serve(probe, fixture, None)?;
     println!("Windows queried X:\\ and X:\\fold_small through the private WinFsp host");
-    Arc::try_unwrap(probe).map_err(|_| anyhow::anyhow!("WinFsp host retained the probe session"))
+    Ok(session.probe)
+}
+
+pub(super) fn check_copy(
+    probe: Probe,
+    fixture: &Superblock,
+    counts: &IoCounts,
+    released: &Path,
+) -> Result<()> {
+    let Session { probe, observed } = serve(probe, fixture, Some(counts))?;
+    let inode = observed
+        .created
+        .context("WinFsp create callback did not run")?;
+    anyhow::ensure!(
+        observed.reopened == Some(inode),
+        "WinFsp alias did not reopen the created inode"
+    );
+    anyhow::ensure!(
+        observed.sparse_sectors == Some(0) && observed.written_sectors == 16,
+        "unexpected sparse or written allocation"
+    );
+    let generation = inode.generation.context("probe inode lacks a generation")?;
+    let atime_ns = observed
+        .atime_ns
+        .context("WinFsp timestamp callback did not run")?;
+    let (_, attr) = probe.reopen(ALIAS.as_bytes())?;
+    anyhow::ensure!(
+        (attr.mtime, attr.mtime_nsec) == COPY_MTIME,
+        "probe modification time differs"
+    );
+    anyhow::ensure!(
+        i128::from(attr.atime) * 1_000_000_000 + i128::from(attr.atime_nsec) == atime_ns,
+        "probe access time changed"
+    );
+    probe.finish()?;
+    fs::write(
+        released.with_file_name("host-copy-before.json"),
+        format!("{{\"atime_ns\":{atime_ns}}}\n"),
+    )?;
+    println!(
+        "{{\"inode\":{},\"generation\":{generation},\"sparse_size\":{COPY_SIZE},\"sparse_sectors\":0,\"size\":{COPY_SIZE},\"sectors\":16,\"writes\":0,\"flushes\":1}}",
+        inode.ino
+    );
+    Ok(())
 }
 
 fn check_mounted_paths() -> Result<()> {
@@ -164,10 +470,7 @@ fn check_mounted_paths() -> Result<()> {
             .open(&path)
             .with_context(|| format!("open WinFsp directory {}", path.display()))?;
         anyhow::ensure!(
-            directory
-                .metadata()
-                .with_context(|| format!("query WinFsp directory {}", path.display()))?
-                .is_dir(),
+            directory.metadata()?.is_dir(),
             "{} is not a directory",
             path.display()
         );
@@ -175,6 +478,52 @@ fn check_mounted_paths() -> Result<()> {
     anyhow::ensure!(
         matches!(fs::metadata(root.join("fold_large")), Err(error) if error.kind() == io::ErrorKind::NotFound),
         "WinFsp exposed a path outside the probe view"
+    );
+    Ok(())
+}
+
+fn copy_through_windows(counts: &IoCounts) -> Result<()> {
+    let parent = Path::new("X:\\fold_small");
+    let created = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(parent.join(STORED))
+        .context("create probe through WinFsp")?;
+    anyhow::ensure!(
+        created.metadata()?.len() == 0,
+        "new probe file is not empty"
+    );
+    drop(created);
+    let mut reopened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(parent.join(ALIAS))
+        .context("reopen case alias through WinFsp")?;
+    reopened
+        .set_len(COPY_SIZE)
+        .context("resize probe through WinFsp")?;
+    anyhow::ensure!(
+        reopened.metadata()?.len() == COPY_SIZE,
+        "Windows reported the wrong grown size"
+    );
+    reopened
+        .write_all(&copy_payload())
+        .context("write probe through WinFsp")?;
+    let modified = UNIX_EPOCH + Duration::new(COPY_MTIME.0 as u64, COPY_MTIME.1);
+    reopened
+        .set_times(FileTimes::new().set_modified(modified))
+        .context("set modification time through WinFsp")?;
+    anyhow::ensure!(
+        reopened.metadata()?.modified()? == modified,
+        "Windows reported the wrong modification time"
+    );
+    let writes = counts.writes.load(Relaxed);
+    let flushes = counts.flushes.load(Relaxed);
+    reopened.sync_all().context("flush probe through WinFsp")?;
+    anyhow::ensure!(
+        (counts.writes.load(Relaxed), counts.flushes.load(Relaxed)) == (writes, flushes + 1),
+        "WinFsp file flush did not perform exactly one device flush and zero writes"
     );
     Ok(())
 }
