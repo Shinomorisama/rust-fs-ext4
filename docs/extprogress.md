@@ -181,6 +181,11 @@ time and calls `CopyFileW` into the private WinFsp drive. The trace records
 the native result and checked callbacks for create, sparse resize, write,
 timestamp update and close. The VM reopens through the alternate spelling,
 flushes the same inode, removes the drive, and verifies checked finish.
+The first run reached the timestamp callback and refused the bundled
+request. The native probe now accepts creation and change time fields
+only with the reference modification time on the completed copy.
+It records those fields and keeps ext4's existing birth time and
+checked change-time behavior.
 
 The pinned Linux VM opens the alias first and compares the complete
 released file, its allocation and both timestamps with the independent

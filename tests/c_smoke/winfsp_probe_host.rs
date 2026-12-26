@@ -87,6 +87,7 @@ struct Session {
 struct Context {
     session: Arc<Mutex<Session>>,
     writable: bool,
+    native_copy: bool,
     total_size: u64,
     free_size: u64,
     trace: Option<CopyTrace>,
@@ -418,14 +419,20 @@ impl FileSystemContext for Context {
     ) -> FspResult<()> {
         let result = (|| {
             let file = self.writable_file(handle)?;
-            if !matches!(attributes, 0 | u32::MAX)
-                || creation_time != 0
-                || access_time != 0
-                || change_time != 0
-            {
+            if !matches!(attributes, 0 | u32::MAX) || access_time != 0 {
                 return Err(STATUS_INVALID_PARAMETER.into());
             }
             let mut session = self.session()?;
+            // CopyFileW can bundle creation and change times with the
+            // source mtime. Accept that shape only for this completed
+            // native probe copy and use the checked mtime transaction.
+            let native_timestamp = self.native_copy
+                && session.observed.written_sectors == 16
+                && session.observed.atime_ns.is_none()
+                && write_time == unix_to_filetime(COPY_MTIME.0, COPY_MTIME.1);
+            if (creation_time != 0 || change_time != 0) && !native_timestamp {
+                return Err(STATUS_INVALID_PARAMETER.into());
+            }
             let before = session.probe.stat(file).map_err(probe_error)?;
             let Some(time) = filetime_to_unix(write_time) else {
                 *info = file_info(file.inode(), &before);
@@ -435,7 +442,17 @@ impl FileSystemContext for Context {
                 .probe
                 .set_mtime(file, time.secs, time.nsec)
                 .map_err(probe_error)?;
-            if (after.atime, after.atime_nsec) != (before.atime, before.atime_nsec) {
+            if (
+                after.atime,
+                after.atime_nsec,
+                after.crtime,
+                after.crtime_nsec,
+            ) != (
+                before.atime,
+                before.atime_nsec,
+                before.crtime,
+                before.crtime_nsec,
+            ) {
                 return Err(STATUS_IO_DEVICE_ERROR.into());
             }
             session.observed.atime_ns =
@@ -445,7 +462,7 @@ impl FileSystemContext for Context {
         })();
         self.trace_result(
             "timestamp",
-            format_args!("attributes={attributes:#x} atime={access_time} mtime={write_time}"),
+            format_args!("attributes={attributes:#x} birth={creation_time} atime={access_time} mtime={write_time} change={change_time}"),
             handle.inode(),
             &result,
         );
@@ -528,6 +545,7 @@ fn serve(
         Context {
             session: Arc::clone(&session),
             writable: copy.is_some(),
+            native_copy: copy.is_some_and(|(_, mode, _)| matches!(mode, CopyMode::Native)),
             total_size: fixture.blocks_count * block_size,
             free_size: fixture.free_blocks_count * block_size,
             trace: trace.clone(),
