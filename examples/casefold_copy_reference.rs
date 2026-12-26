@@ -615,6 +615,7 @@ enum CopyRelease {
     CallbackFlush,
     ProbeMtime,
     ProbeFlush,
+    NativeProbeCopy,
 }
 
 #[cfg(unix)]
@@ -651,6 +652,11 @@ fn compare_copy_release(dir: &Path, step: CopyRelease) {
             "driver-probe-flushed",
             "probe-flush",
             "Linux verifies all 5123 bytes and timestamps after explicit private probe flush and finish",
+        ),
+        CopyRelease::NativeProbeCopy => (
+            "native-copy",
+            "native-copy",
+            "Linux verifies all 5123 bytes and timestamps after the native Windows copy and release",
         ),
     };
     let input = fs::read(dir.join("fixture.img")).unwrap();
@@ -802,6 +808,9 @@ fn main() {
         Some("--callback-mtime") => return compare_copy_release(&dir, CopyRelease::CallbackMtime),
         Some("--probe-mtime") => return compare_copy_release(&dir, CopyRelease::ProbeMtime),
         Some("--probe-flush") => return compare_copy_release(&dir, CopyRelease::ProbeFlush),
+        Some("--native-probe-copy") => {
+            return compare_copy_release(&dir, CopyRelease::NativeProbeCopy)
+        }
         Some("--callback-flush") => return compare_copy_release(&dir, CopyRelease::CallbackFlush),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),

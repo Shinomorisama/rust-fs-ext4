@@ -137,6 +137,8 @@ enum Mode {
     HostCopy,
     #[cfg(windows)]
     HostFlushFailure,
+    #[cfg(windows)]
+    NativeCopy,
 }
 
 pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
@@ -152,6 +154,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Some("--casefold-probe-host-copy") => Mode::HostCopy,
         #[cfg(windows)]
         Some("--casefold-probe-host-flush-failure") => Mode::HostFlushFailure,
+        #[cfg(windows)]
+        Some("--casefold-probe-native-copy") => Mode::NativeCopy,
         _ => return Ok(false),
     };
     anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
@@ -172,6 +176,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Mode::HostCopy => "host-copy.img",
         #[cfg(windows)]
         Mode::HostFlushFailure => "host-flush-failed.img",
+        #[cfg(windows)]
+        Mode::NativeCopy => "native-copy.img",
     };
     let released = root.join("winfsp-probe-build").join(output);
     let metadata = fs::symlink_metadata(&fixture)?;
@@ -226,14 +232,18 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         return Ok(true);
     }
     #[cfg(windows)]
-    if matches!(mode, Mode::HostCopy | Mode::HostFlushFailure) {
+    if matches!(
+        mode,
+        Mode::HostCopy | Mode::HostFlushFailure | Mode::NativeCopy
+    ) {
         let fixture_superblock = fs_ext4::Superblock::parse(original[1024..2048].to_vec())?;
-        let flush_mode = if matches!(mode, Mode::HostFlushFailure) {
-            host::FlushMode::Fail
-        } else {
-            host::FlushMode::Succeed
+        let copy_mode = match mode {
+            Mode::HostCopy => host::CopyMode::Scripted,
+            Mode::HostFlushFailure => host::CopyMode::FailedFlush,
+            Mode::NativeCopy => host::CopyMode::Native,
+            _ => unreachable!(),
         };
-        host::check_copy(probe, &fixture_superblock, &counts, &released, flush_mode)?;
+        host::check_copy(probe, &fixture_superblock, &counts, &released, copy_mode)?;
         return Ok(true);
     }
     if matches!(mode, Mode::OpenRelease) {
