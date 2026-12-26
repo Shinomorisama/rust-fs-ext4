@@ -12,13 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify recovery when a Windows flush on the private WinFsp drive fails.**
-Verify the exact-source [mounted copy result](#windows-copies-through-the-private-winfsp-drive).
-After the completed timestamped copy, fail the next backing flush. Check
-the Windows caller's error, drive removal, finish refusal, and retained
-image and recovery marker. Recover the image in the pinned Linux VM and
-compare the copy with the same-run timestamped reference. Keep public
-casefold write refusal. Stop after this one flush-failure comparison.
+**Next `do next` · exercise `CopyFileW` through the private WinFsp drive.**
+Verify the exact-source [mounted flush-failure result](#linux-recovers-the-copy-after-windows-reports-a-mounted-flush-failure).
+Use the same verified disposable image and the ordinary
+[`CopyFileW` trace](#the-windows-copy-needs-a-session-and-a-bound-file-handle).
+Drive the copy from the native Windows API, record the callbacks and their
+statuses, and confirm Linux reads the exact 5,123 bytes and timestamps after
+flush and release. Qualify any additional callback shape against the existing
+checked operations. Keep public casefold write refusal. Stop at this one
+native-copy checkpoint.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -45,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The private host passed visibility, drive removal, and byte-identical release. The mounted copy now exercises create and alias reopen, sparse resize, payload write, timestamp and flush through Windows calls. Exact-source evidence is pending at push. Mounted failure recovery, Windows copy application coverage and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The private mounted copy passed create and alias reopen, sparse resize, payload write, timestamp, flush and release. The VM workflow now checks an explicit mounted flush failure, refusal to finish, and Linux recovery. Exact-source failure evidence is pending at push. Native Windows copy application coverage and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -174,6 +176,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Linux recovers the copy after Windows reports a mounted flush failure
+
+The VM test injects one backing-device flush error after the mounted
+Windows copy and timestamp update have committed. The file handle's
+Windows flush must return `ERROR_IO_DEVICE`. The test checks drive
+removal, finish refusal, and zero additional writes or flushes over
+shutdown and finish. The retained image must keep the recovery marker
+with a zero journal cursor.
+
+The pinned Linux VM recovers a copy of that image and verifies the
+original spelling, inode and generation, both timestamps and all 5,123
+committed bytes, including a fresh read-only mount. It checks all five
+filesystem checker passes and verifies the source failure image retains
+its original digest. Exact-source evidence is pending at push. Local
+evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-probe-host-flush-failure/`.
+
 ### Windows copies through the private WinFsp drive
 
 The five requested checks share one verified disposable image and one
@@ -187,8 +206,9 @@ writes. The host is stopped and removed before the session finishes.
 The pinned Linux VM compares the cold mounted copy with its independent
 timestamped reference. The comparison checks the stored spelling, exact
 bytes, timestamps, generation, allocation and all five filesystem
-checker passes. Exact-source comparison is pending at push. Local evidence
+checker passes. The exact-source comparison passed for `3accb77`. Local evidence
 is under `casefold-evidence/checked-recovery-admission/winfsp-probe-host-copy/`.
+[Windows and Linux VMs](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/51901312161) · [Verified comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/51901312161/artifacts/17894098382)
 
 ### Windows mounts and releases the private WinFsp probe
 

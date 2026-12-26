@@ -2,9 +2,11 @@
 
 use super::{copy_payload, IoCounts, Probe, COPY_MTIME, COPY_SIZE};
 use anyhow::{Context as _, Result};
+use fs_ext4::block_io::FileDevice;
+use fs_ext4::features::Incompat;
 use fs_ext4::fs::WinFspProbeFile;
 use fs_ext4::inode::Inode;
-use fs_ext4::{Error, InodeRef, Superblock};
+use fs_ext4::{jbd2, Error, Filesystem, InodeRef, Superblock};
 use std::ffi::c_void;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, Write};
@@ -15,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 use widestring::U16CStr;
 use windows::Win32::Foundation::{
-    STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR,
+    ERROR_IO_DEVICE, STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR,
     STATUS_MEDIA_WRITE_PROTECTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -36,6 +38,25 @@ const ALIAS: &str = "copy-probe.bin";
 const DIRECTORY_FILE: u32 = 0x0001;
 const DELETE_ON_CLOSE: u32 = 0x1000;
 const DELETE_ACCESS: u32 = 0x10000;
+
+#[derive(Clone, Copy)]
+pub(super) enum FlushMode {
+    Succeed,
+    Fail,
+}
+
+struct FlushObservation {
+    after: [usize; 3],
+    windows_error: i32,
+}
+
+fn device_counts(counts: &IoCounts) -> [usize; 3] {
+    [
+        counts.writes.load(Relaxed),
+        counts.flushes.load(Relaxed),
+        counts.failed_flushes.load(Relaxed),
+    ]
+}
 
 #[derive(Default)]
 struct Observations {
@@ -348,7 +369,11 @@ fn drive_present() -> io::Result<bool> {
     Ok(drives & DRIVE_MASK != 0)
 }
 
-fn serve(probe: Probe, fixture: &Superblock, copy: Option<&IoCounts>) -> Result<Session> {
+fn serve(
+    probe: Probe,
+    fixture: &Superblock,
+    copy: Option<(&IoCounts, FlushMode)>,
+) -> Result<(Session, Option<FlushObservation>)> {
     anyhow::ensure!(
         !drive_present()?,
         "WinFsp probe mount point X: is already in use"
@@ -387,11 +412,8 @@ fn serve(probe: Probe, fixture: &Superblock, copy: Option<&IoCounts>) -> Result<
         .map_err(|e| anyhow::anyhow!("start WinFsp probe host: {e}"))
         .and_then(|()| {
             let paths = check_mounted_paths().and_then(|()| {
-                if let Some(counts) = copy {
-                    copy_through_windows(counts)
-                } else {
-                    Ok(())
-                }
+                copy.map(|(counts, mode)| copy_through_windows(counts, mode))
+                    .transpose()
             });
             host.stop();
             paths
@@ -399,7 +421,7 @@ fn serve(probe: Probe, fixture: &Superblock, copy: Option<&IoCounts>) -> Result<
     host.unmount();
     drop(host);
     anyhow::ensure!(!drive_present()?, "WinFsp probe drive is still mounted");
-    observed?;
+    let flush = observed?;
     let session = Arc::try_unwrap(session)
         .map_err(|_| anyhow::anyhow!("WinFsp host retained the probe session"))?
         .into_inner()
@@ -408,11 +430,11 @@ fn serve(probe: Probe, fixture: &Superblock, copy: Option<&IoCounts>) -> Result<
         session.observed.directories == 3,
         "Windows did not query both probe directories"
     );
-    Ok(session)
+    Ok((session, flush))
 }
 
 pub(super) fn check_lifecycle(probe: Probe, fixture: &Superblock) -> Result<Probe> {
-    let session = serve(probe, fixture, None)?;
+    let (session, _) = serve(probe, fixture, None)?;
     println!("Windows queried X:\\ and X:\\fold_small through the private WinFsp host");
     Ok(session.probe)
 }
@@ -422,8 +444,10 @@ pub(super) fn check_copy(
     fixture: &Superblock,
     counts: &IoCounts,
     released: &Path,
+    mode: FlushMode,
 ) -> Result<()> {
-    let Session { probe, observed } = serve(probe, fixture, Some(counts))?;
+    let (Session { probe, observed }, flush) = serve(probe, fixture, Some((counts, mode)))?;
+    let flush = flush.context("Windows file flush did not run")?;
     let inode = observed
         .created
         .context("WinFsp create callback did not run")?;
@@ -439,7 +463,37 @@ pub(super) fn check_copy(
     let atime_ns = observed
         .atime_ns
         .context("WinFsp timestamp callback did not run")?;
-    let (_, attr) = probe.reopen(ALIAS.as_bytes())?;
+    let (attr, sidecar, recovery) = if matches!(mode, FlushMode::Fail) {
+        anyhow::ensure!(
+            matches!(probe.finish(), Err(Error::ReadOnly)),
+            "finish did not refuse the failed session"
+        );
+        anyhow::ensure!(
+            device_counts(counts) == flush.after,
+            "drive removal or refused finish performed additional device writes or flushes"
+        );
+        // Open the retained image read-only after the session releases its handle.
+        let cold = Filesystem::mount_lazy(Arc::new(FileDevice::open_path(released)?))?;
+        anyhow::ensure!(
+            cold.sb.feature_incompat & Incompat::RECOVER.bits() != 0 && !cold.sb.is_clean(),
+            "failed flush did not retain the recovery marker"
+        );
+        let journal = jbd2::read_superblock(&cold)?.context("retained image lacks a journal")?;
+        anyhow::ensure!(journal.is_clean(), "retained journal cursor is active");
+        let evidence = format!(
+            ",\"windows_error\":{},\"finish_refused\":true,\"cleanup_writes\":0,\"cleanup_flushes\":0,\"recover\":true,\"journal_sequence\":{},\"journal_cursor\":{}",
+            flush.windows_error, journal.sequence, journal.start
+        );
+        (
+            cold.stat_ino(inode)?,
+            "host-flush-failed-before.json",
+            evidence,
+        )
+    } else {
+        let (_, attr) = probe.reopen(ALIAS.as_bytes())?;
+        probe.finish()?;
+        (attr, "host-copy-before.json", String::new())
+    };
     anyhow::ensure!(
         (attr.mtime, attr.mtime_nsec) == COPY_MTIME,
         "probe modification time differs"
@@ -448,13 +502,12 @@ pub(super) fn check_copy(
         i128::from(attr.atime) * 1_000_000_000 + i128::from(attr.atime_nsec) == atime_ns,
         "probe access time changed"
     );
-    probe.finish()?;
     fs::write(
-        released.with_file_name("host-copy-before.json"),
+        released.with_file_name(sidecar),
         format!("{{\"atime_ns\":{atime_ns}}}\n"),
     )?;
     println!(
-        "{{\"inode\":{},\"generation\":{generation},\"sparse_size\":{COPY_SIZE},\"sparse_sectors\":0,\"size\":{COPY_SIZE},\"sectors\":16,\"writes\":0,\"flushes\":1}}",
+        "{{\"inode\":{},\"generation\":{generation},\"sparse_size\":{COPY_SIZE},\"sparse_sectors\":0,\"size\":{COPY_SIZE},\"sectors\":16,\"writes\":0,\"flushes\":1{recovery}}}",
         inode.ino
     );
     Ok(())
@@ -482,7 +535,7 @@ fn check_mounted_paths() -> Result<()> {
     Ok(())
 }
 
-fn copy_through_windows(counts: &IoCounts) -> Result<()> {
+fn copy_through_windows(counts: &IoCounts, mode: FlushMode) -> Result<FlushObservation> {
     let parent = Path::new("X:\\fold_small");
     let created = OpenOptions::new()
         .read(true)
@@ -518,12 +571,37 @@ fn copy_through_windows(counts: &IoCounts) -> Result<()> {
         reopened.metadata()?.modified()? == modified,
         "Windows reported the wrong modification time"
     );
-    let writes = counts.writes.load(Relaxed);
-    let flushes = counts.flushes.load(Relaxed);
-    reopened.sync_all().context("flush probe through WinFsp")?;
+    let [writes, flushes, failed] = device_counts(counts);
+    let windows_error = match mode {
+        FlushMode::Succeed => {
+            reopened.sync_all().context("flush probe through WinFsp")?;
+            0
+        }
+        FlushMode::Fail => {
+            counts.fail_next_flush.store(true, Relaxed);
+            let error = reopened
+                .sync_all()
+                .err()
+                .context("Windows flush succeeded despite the injected error")?;
+            anyhow::ensure!(
+                error.raw_os_error() == Some(ERROR_IO_DEVICE.0 as i32),
+                "Windows flush did not report ERROR_IO_DEVICE: {error}"
+            );
+            ERROR_IO_DEVICE.0 as i32
+        }
+    };
+    let after = device_counts(counts);
     anyhow::ensure!(
-        (counts.writes.load(Relaxed), counts.flushes.load(Relaxed)) == (writes, flushes + 1),
+        after
+            == [
+                writes,
+                flushes + 1,
+                failed + usize::from(matches!(mode, FlushMode::Fail))
+            ],
         "WinFsp file flush did not perform exactly one device flush and zero writes"
     );
-    Ok(())
+    Ok(FlushObservation {
+        after,
+        windows_error,
+    })
 }

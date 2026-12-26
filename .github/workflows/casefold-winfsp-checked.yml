@@ -327,6 +327,22 @@ jobs:
               "$hash  $_"
             } | Set-Content "$evidence/host-copy.sha256"
 
+      - name: Fail a flush on the private WinFsp drive
+        if: github.event_name == 'push'
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-probe-build"
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          & "$evidence/ext4.exe" --casefold-probe-host-flush-failure 2>&1 | Tee-Object "$evidence/host-flush-failed.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @('host-flush-failed.img', 'host-flush-failed-before.json', 'host-flush-failed.log') |
+            ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath "$evidence/$_" -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $_"
+            } | Set-Content "$evidence/host-flush-failed.sha256"
+
       - name: Retain the probe build evidence
         if: always() && steps.probe-build.outcome != 'skipped' && github.event_name == 'push'
         uses: actions/upload-artifact@v4
@@ -409,7 +425,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Compare the empty, filled and timestamped files on cold Linux mounts
+      - name: Compare the Windows copies and recover the failed flush in Linux
         id: compare-copy
         run: |
           set -euo pipefail
@@ -425,19 +441,25 @@ jobs:
           (cd "$windows" && tr -d '\r' < write-payload.sha256 | sha256sum -c -)
           (cd "$windows" && tr -d '\r' < timestamp-copy.sha256 | sha256sum -c -)
           (cd "$windows" && tr -d '\r' < host-copy.sha256 | sha256sum -c -)
+          (cd "$windows" && tr -d '\r' < host-flush-failed.sha256 | sha256sum -c -)
           cp "$windows/driver-probe-reopen.img" "$fixture/driver-probe-reopen.img"
           cp "$windows/driver-copy-content.img" "$fixture/driver-copy-content.img"
           cp "$windows/driver-copy-timestamp.img" "$windows/driver-copy-timestamp-before.json" "$fixture/"
           cp "$windows/host-copy.img" "$fixture/driver-probe-flushed.img"
           cp "$windows/host-copy-before.json" "$fixture/driver-probe-flushed-before.json"
+          cp "$windows/host-flush-failed.img" "$fixture/driver-probe-flush-failed.img"
+          cp "$windows/host-flush-failed-before.json" "$fixture/driver-probe-flush-failed-before.json"
           cargo build --locked --example casefold_copy_reference
           ../fs-linux-test-harness/scripts/vm.sh session bash -euo pipefail -c '
             target/debug/examples/casefold_copy_reference --probe-reopen
             target/debug/examples/casefold_copy_reference --copy-content
             target/debug/examples/casefold_copy_reference --copy-timestamp
             target/debug/examples/casefold_copy_reference --probe-flush
+            target/debug/examples/casefold_copy_reference --recover-failed-probe-flush
           ' 2>&1 | tee "$fixture/windows-compare.log"
           (cd "$fixture" && sha256sum -c probe-reopen.sha256 && sha256sum -c copy-content.sha256 && sha256sum -c copy-timestamp.sha256 && sha256sum -c probe-flush.sha256)
+          (cd "$fixture" && sha256sum -c probe-flush-failed-content.sha256)
+          cmp "$windows/host-flush-failed.img" "$fixture/driver-probe-flush-failed.img"
           python3 - "$fixture" "$windows" <<'PY'
           import json
           from pathlib import Path
@@ -450,6 +472,7 @@ jobs:
               ("write-payload", "driver-copy-content"),
               ("timestamp-copy", "driver-copy-timestamp"),
               ("host-copy", "driver-probe-flushed"),
+              ("host-flush-failed", "cold-probe-flush"),
           ]:
               observed = json.loads((windows / f"{operation}.log").read_text(encoding="utf-8-sig"))
               cold = json.loads((fixture / f"{phase}.json").read_text())
@@ -460,18 +483,25 @@ jobs:
                   assert (observed["size"], observed["sectors"]) == (cold["size"], cold["sectors"]) == (5123, 16)
               if operation == "timestamp-copy":
                   assert json.loads((windows / "timestamp-flush.json").read_text()) == {"writes": 0, "flushes": 1}
-              if operation == "host-copy":
+              if operation in ("host-copy", "host-flush-failed"):
                   assert (observed["writes"], observed["flushes"]) == (0, 1)
-              if operation in ("timestamp-copy", "host-copy"):
+              if operation in ("timestamp-copy", "host-copy", "host-flush-failed"):
                   assert cold["mtime_ns"] == 1_700_000_123_456_789_100 and cold["atime_preserved"] is True
+              images = [f"{phase}.img"]
+              if operation == "host-flush-failed":
+                  assert observed["windows_error"] == 1117
+                  assert observed["finish_refused"] is True and observed["recover"] is True
+                  assert (observed["cleanup_writes"], observed["cleanup_flushes"], observed["journal_cursor"]) == (0, 0, 0)
+                  images = ["driver-probe-flush-failed.img", "recovered-probe-flush.img"]
               # The comparator has already verified one group, 4 KiB blocks and 256-byte inodes.
-              with (fixture / f"{phase}.img").open("rb") as image:
-                  image.seek(4096)
-                  group = image.read(64)
-                  low = struct.unpack_from("<I", group, 0x08)[0]
-                  high = struct.unpack_from("<I", group, 0x28)[0]
-                  image.seek((high << 32 | low) * 4096 + (inode - 1) * 256 + 0x64)
-                  assert struct.unpack("<I", image.read(4))[0] == observed["generation"]
+              for name in images:
+                  with (fixture / name).open("rb") as image:
+                      image.seek(4096)
+                      group = image.read(64)
+                      low = struct.unpack_from("<I", group, 0x08)[0]
+                      high = struct.unpack_from("<I", group, 0x28)[0]
+                      image.seek((high << 32 | low) * 4096 + (inode - 1) * 256 + 0x64)
+                      assert struct.unpack("<I", image.read(4))[0] == observed["generation"]
               (fixture / f"windows-{operation}.json").write_text(json.dumps(observed) + "\n")
           PY
       - name: Verify comparison VM shutdown
@@ -507,10 +537,17 @@ jobs:
             tmp/strict-casefold-copy/driver-probe-flushed-before.json
             tmp/strict-casefold-copy/driver-probe-flushed.e2fsck.txt
             tmp/strict-casefold-copy/probe-flush.sha256
+            tmp/strict-casefold-copy/replay-probe-flush.json
+            tmp/strict-casefold-copy/cold-probe-flush.json
+            tmp/strict-casefold-copy/recovered-probe-flush.img
+            tmp/strict-casefold-copy/recovered-probe-flush-before.json
+            tmp/strict-casefold-copy/recovered-probe-flush.e2fsck.txt
+            tmp/strict-casefold-copy/probe-flush-failed-content.sha256
             tmp/strict-casefold-copy/windows-create-reopen.json
             tmp/strict-casefold-copy/windows-write-payload.json
             tmp/strict-casefold-copy/windows-timestamp-copy.json
             tmp/strict-casefold-copy/windows-host-copy.json
+            tmp/strict-casefold-copy/windows-host-flush-failed.json
             tmp/strict-casefold-copy/windows-compare.log
             tmp/strict-casefold-copy/windows-vm-status.log
           if-no-files-found: error

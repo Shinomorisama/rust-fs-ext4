@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
@@ -60,6 +60,8 @@ fn copy_payload() -> Vec<u8> {
 struct IoCounts {
     writes: AtomicUsize,
     flushes: AtomicUsize,
+    fail_next_flush: AtomicBool,
+    failed_flushes: AtomicUsize,
 }
 
 struct Image {
@@ -117,6 +119,10 @@ unsafe extern "C" fn write(ctx: *mut c_void, buf: *const c_void, offset: u64, le
 unsafe extern "C" fn flush(ctx: *mut c_void) -> i32 {
     let image = unsafe { &*ctx.cast::<Image>() };
     image.counts.flushes.fetch_add(1, Relaxed);
+    if image.counts.fail_next_flush.swap(false, Relaxed) {
+        image.counts.failed_flushes.fetch_add(1, Relaxed);
+        return 1;
+    }
     i32::from(image.with_file(|file| file.sync_all()).is_err())
 }
 
@@ -129,6 +135,8 @@ enum Mode {
     HostLifecycle,
     #[cfg(windows)]
     HostCopy,
+    #[cfg(windows)]
+    HostFlushFailure,
 }
 
 pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
@@ -142,6 +150,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Some("--casefold-probe-host-lifecycle") => Mode::HostLifecycle,
         #[cfg(windows)]
         Some("--casefold-probe-host-copy") => Mode::HostCopy,
+        #[cfg(windows)]
+        Some("--casefold-probe-host-flush-failure") => Mode::HostFlushFailure,
         _ => return Ok(false),
     };
     anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
@@ -160,6 +170,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Mode::HostLifecycle => "host-released.img",
         #[cfg(windows)]
         Mode::HostCopy => "host-copy.img",
+        #[cfg(windows)]
+        Mode::HostFlushFailure => "host-flush-failed.img",
     };
     let released = root.join("winfsp-probe-build").join(output);
     let metadata = fs::symlink_metadata(&fixture)?;
@@ -214,9 +226,14 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         return Ok(true);
     }
     #[cfg(windows)]
-    if matches!(mode, Mode::HostCopy) {
+    if matches!(mode, Mode::HostCopy | Mode::HostFlushFailure) {
         let fixture_superblock = fs_ext4::Superblock::parse(original[1024..2048].to_vec())?;
-        host::check_copy(probe, &fixture_superblock, &counts, &released)?;
+        let flush_mode = if matches!(mode, Mode::HostFlushFailure) {
+            host::FlushMode::Fail
+        } else {
+            host::FlushMode::Succeed
+        };
+        host::check_copy(probe, &fixture_superblock, &counts, &released, flush_mode)?;
         return Ok(true);
     }
     if matches!(mode, Mode::OpenRelease) {
