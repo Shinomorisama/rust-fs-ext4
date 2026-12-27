@@ -12,13 +12,14 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · read the native copy again in Windows after Linux.**
-Verify the exact-source [native Windows copy result](#windows-copies-with-copyfilew-through-the-private-drive).
-Use the same released image that passed the pinned Linux comparison.
-Return it to a fresh Windows VM and mount it through the ordinary read-only
-adapter. Open the case alias first, verify the stored name, exact bytes and
-modification time, then release the drive and verify the image digest.
-Keep public casefold write refusal. Stop after this return-to-Windows check.
+**Next `do next` · verify a Linux edit on a fresh Windows mount.**
+Verify the exact-source [return-to-Windows result](#windows-reads-the-same-copy-after-linux).
+Take a disposable copy of the released image and change the existing
+probe file in the pinned Linux VM. Record the new content, modification
+time and unchanged inode identity. Verify the image with the Linux
+checker and pass that exact image to a fresh read-only Windows mount.
+Read the case alias first and verify the Linux edit. Keep public casefold
+write refusal. Stop after this reverse-direction check.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -45,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The ordinary WinFsp round trip and strict read-only control passed. The private mounted copy passed its success and failed-flush recovery checks. The VM workflow now exercises native `CopyFileW`, records and checks its callbacks, and compares the released copy independently in Linux. Exact-source evidence is pending at push. A fresh Windows readback, other copy applications and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW` passed with independent Linux verification. The workflow now returns the same image to a fresh Windows VM for read-only alias lookup and clean release. Exact-source return evidence is pending at push. Linux edits, other copy applications and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -174,6 +175,20 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows reads the same copy after Linux
+
+The Windows copy and Linux check share one image lineage. The Linux
+job retains the verified image alongside its digest, cold-read report
+and filesystem checker report. A fresh Windows runner verifies that
+image and reuses the pinned executable from the same workflow.
+
+The ordinary WinFsp read-only command opens the case alias first.
+The check compares the full 5,123 bytes, existing inode, original
+directory names and exact modification time. The drive is removed
+and the final image digest must match the Linux digest. Exact-source
+evidence is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-probe-return-to-windows/`.
+
 ### Windows copies with CopyFileW through the private drive
 
 The Windows VM prepares a 5,123-byte source with the reference modification
@@ -191,8 +206,10 @@ The pinned Linux VM opens the alias first and compares the complete
 released file, its allocation and both timestamps with the independent
 Linux reference. The workflow checks the traced inode and generation
 against the released image and retains the source, trace, image and
-checker reports. Exact-source evidence is pending at push. Local evidence
+checker reports. The exact-source comparison and full CI passed for
+`476d033`. Local evidence
 is under `casefold-evidence/checked-recovery-admission/winfsp-probe-native-copy/`.
+[Windows and Linux VMs](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/51907295395) · [Verified comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/51907295395/artifacts/17896715648)
 
 ### Linux recovers the copy after Windows reports a mounted flush failure
 

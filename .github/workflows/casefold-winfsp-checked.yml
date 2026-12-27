@@ -7,6 +7,7 @@ on:
       - .github/workflows/casefold-winfsp-checked.yml
       - tests/c_smoke/winfsp_checked.py
       - tests/c_smoke/winfsp_native_trace.py
+      - tests/c_smoke/winfsp_return_copy.py
       - tests/c_smoke/winfsp_probe_link.rs
       - tests/c_smoke/winfsp_probe_host.rs
   workflow_dispatch:
@@ -567,6 +568,7 @@ jobs:
             tmp/strict-casefold-copy/recovered-probe-flush.e2fsck.txt
             tmp/strict-casefold-copy/probe-flush-failed-content.sha256
             tmp/strict-casefold-copy/native-copy.json
+            tmp/strict-casefold-copy/native-copy.img
             tmp/strict-casefold-copy/native-copy-before.json
             tmp/strict-casefold-copy/native-copy.e2fsck.txt
             tmp/strict-casefold-copy/native-copy.sha256
@@ -578,6 +580,52 @@ jobs:
             tmp/strict-casefold-copy/windows-native-copy.json
             tmp/strict-casefold-copy/windows-compare.log
             tmp/strict-casefold-copy/windows-vm-status.log
+          if-no-files-found: error
+          retention-days: 30
+
+  return-probe-to-windows:
+    needs: check-probe-copy
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-copy-probe-build
+          path: ${{ runner.temp }}/winfsp-return-build/
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-copy-probe-comparison
+          path: ${{ runner.temp }}/winfsp-return-linux/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the WinFsp runtime
+        run: choco install winfsp --yes --no-progress
+      - name: Read back the Linux-verified copy in Windows
+        id: return-copy
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-return-evidence"
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          $bin = Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin'
+          $runtime = Get-Item -LiteralPath (Join-Path $bin 'winfsp-x64.dll')
+          "Runner $env:ImageOS $env:ImageVersion" | Set-Content "$evidence/runtime.txt"
+          "WinFsp $($runtime.VersionInfo.ProductVersion)" >> "$evidence/runtime.txt"
+          $env:PATH = "$bin;$env:PATH"
+          python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/ext4.exe" `
+            "$env:RUNNER_TEMP/winfsp-return-linux" "$evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.return-copy.outcome != 'skipped'
+        with:
+          name: winfsp-copy-probe-return
+          path: ${{ runner.temp }}/winfsp-return-evidence/
           if-no-files-found: error
           retention-days: 30
 
