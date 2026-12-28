@@ -357,7 +357,7 @@ jobs:
           $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
           & "$evidence/ext4.exe" --casefold-probe-native-copy 2>&1 | Tee-Object "$evidence/native-copy.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          @('native-copy.img', 'native-copy-before.json', 'native-copy-source.bin', 'native-copy-trace.txt', 'native-copy.log') |
+          @('native-copy.img', 'native-copy-before.json', 'native-copy-source.bin', 'native-copy-duplicate-source.bin', 'native-copy-trace.txt', 'native-copy.log') |
             ForEach-Object {
               $hash = (Get-FileHash -LiteralPath "$evidence/$_" -Algorithm SHA256).Hash.ToLowerInvariant()
               "$hash  $_"

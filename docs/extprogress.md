@@ -12,14 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify native duplicate refusal through the case alias.**
-Confirm the exact-source [Linux edit and Windows readback](#windows-reads-a-linux-edit).
+**Next `do next` · cold-read a non-ASCII alias on Windows and Linux.**
+Confirm the exact-source [native duplicate refusal](#native-copy-refuses-the-case-alias-duplicate).
 If that check fails, resolve its first demonstrated failure before continuing.
-On the private WinFsp probe, call `CopyFileW` with fail-if-exists enabled
-and the alternate spelling of the completed copy as the destination.
-Require an existing-file result. Verify that the original spelling, inode,
-payload and modification time survive release and a cold Linux checker run.
-Keep public casefold writes blocked and stop after this control.
+Use the existing `Café` entry in the checked image to test an uppercase
+decomposed spelling on fresh read-only Linux and Windows mounts. Open
+that alias before enumerating the directory. Compare bytes, both inode
+reports and the original stored name. Verify that both releases leave
+the image digest unchanged. Keep public casefold writes blocked and
+stop after this control.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -46,7 +47,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW` passed with independent Linux verification and fresh read-only Windows return. The workflow now also edits the same file in Linux and returns the edited image to Windows. Exact-source edit evidence is pending at push. Native duplicate refusal, other copy applications and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW` passed with independent Linux verification, and fresh Windows readback saw the Linux edit. Native duplicate refusal is pending at push. Non-ASCII Windows aliases, other copy applications and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -175,6 +176,22 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Native copy refuses the case alias duplicate
+
+The private WinFsp test creates the original copy, then uses `CopyFileW`
+with fail-if-exists enabled and the alternate spelling as its destination.
+The second source has different bytes and a later modification time. The
+checked alias lookup distinguishes an existing name from absence if WinFsp
+asks the private create callback. The trace requires a Windows existing-file
+result and zero device writes or flushes during the duplicate attempt.
+
+The mounted probe reopens the original file through the alias and flushes
+and releases it. The pinned Linux VM checks its exact bytes, original
+name, inode, generation, modification time and allocation. Independent
+filesystem checks and both Windows readback cases remain required.
+Exact-source CI is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-native-duplicate/`.
+
 ### Windows reads a Linux edit
 
 The checked workflow copies the released Windows image after its Linux
@@ -189,8 +206,14 @@ The fresh Windows runner mounts the edited image read-only after the original
 return control. It verifies the edited image and report digests, opens the
 alias before enumeration, and checks the new bytes and exact modification
 time against the fixed edit. Both spellings must resolve to the original inode.
-Drive removal and an unchanged image digest are required. Exact-source CI is
-pending at push. Local evidence is under
+Drive removal and an unchanged image digest are required. Source `5e5c96e`
+passed [WinFsp integration](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52200333327),
+[strict Linux comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52200333375)
+and [full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52200333316).
+The Linux report and edited image are in artifact **18013235357**.
+Windows return artifact **18011938172** verified all 5,123 edited bytes,
+the same inode, the exact new timestamp and an unchanged image digest.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/linux-edit-to-windows/`.
 
 ### Windows reads the same copy after Linux

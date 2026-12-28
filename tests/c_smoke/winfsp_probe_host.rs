@@ -14,11 +14,12 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use widestring::{U16CStr, U16CString};
 use windows::Win32::Foundation::{
-    ERROR_IO_DEVICE, STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR,
-    STATUS_MEDIA_WRITE_PROTECTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_IO_DEVICE, STATUS_ACCESS_DENIED,
+    STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -299,6 +300,7 @@ impl FileSystemContext for Context {
         reparse: bool,
         info: &mut OpenFileInfo,
     ) -> FspResult<Handle> {
+        let path = path.to_string_lossy();
         let result = (|| {
             self.require_write()?;
             check_open_options(options, access)?;
@@ -310,12 +312,14 @@ impl FileSystemContext for Context {
             {
                 return Err(STATUS_INVALID_PARAMETER.into());
             }
-            let path = path.to_string_lossy();
             let name = file_name(&path)?;
-            if name != STORED {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
-            }
             let mut session = self.session()?;
+            if name != STORED {
+                // Only the stored spelling can create the probe file. A
+                // checked lookup distinguishes a duplicate alias from absence.
+                session.probe.reopen(name.as_bytes()).map_err(probe_error)?;
+                return Err(STATUS_OBJECT_NAME_COLLISION.into());
+            }
             let (file, attr) = session.probe.create().map_err(probe_error)?;
             session.observed.created = Some(file.inode());
             *info.as_mut() = file_info(file.inode(), &attr);
@@ -760,19 +764,9 @@ fn copy_through_windows(counts: &IoCounts, mode: FlushMode) -> Result<FlushObser
     flush_windows(&reopened, counts, mode)
 }
 
-fn copy_native(
-    counts: &IoCounts,
-    released: &Path,
-    trace: Option<&CopyTrace>,
-) -> Result<FlushObservation> {
-    let source = released.with_file_name("native-copy-source.bin");
-    let parent = Path::new("X:\\fold_small");
-    let modified = UNIX_EPOCH + Duration::new(COPY_MTIME.0 as u64, COPY_MTIME.1);
-    let mut input = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&source)?;
-    input.write_all(&copy_payload())?;
+fn native_source(path: &Path, payload: &[u8], modified: SystemTime) -> Result<U16CString> {
+    let mut input = OpenOptions::new().write(true).create_new(true).open(path)?;
+    input.write_all(payload)?;
     input.set_times(
         FileTimes::new()
             .set_accessed(modified)
@@ -781,10 +775,31 @@ fn copy_native(
     input.sync_all()?;
     drop(input);
     anyhow::ensure!(
-        fs::metadata(&source)?.modified()? == modified,
+        fs::metadata(path)?.modified()? == modified,
         "unexpected source modification time"
     );
-    let source = U16CString::from_os_str(&source)?;
+    Ok(U16CString::from_os_str(path)?)
+}
+
+fn copy_native(
+    counts: &IoCounts,
+    released: &Path,
+    trace: Option<&CopyTrace>,
+) -> Result<FlushObservation> {
+    let parent = Path::new("X:\\fold_small");
+    let modified = UNIX_EPOCH + Duration::new(COPY_MTIME.0 as u64, COPY_MTIME.1);
+    let payload = copy_payload();
+    let source = native_source(
+        &released.with_file_name("native-copy-source.bin"),
+        &payload,
+        modified,
+    )?;
+    let duplicate_payload: Vec<_> = payload.into_iter().map(|byte| byte ^ 0xff).collect();
+    let duplicate = native_source(
+        &released.with_file_name("native-copy-duplicate-source.bin"),
+        &duplicate_payload,
+        modified + Duration::from_secs(1),
+    )?;
     let destination = U16CString::from_os_str(&parent.join(STORED))?;
     // The two paths are NUL-terminated and remain live until CopyFileW returns.
     let copied = unsafe { CopyFileW(source.as_ptr(), destination.as_ptr(), 1) };
@@ -804,6 +819,7 @@ fn copy_native(
     if let Some(trace) = trace {
         record(trace, "op=CopyFileW win32=0".to_owned());
     }
+    check_native_duplicate(counts, &duplicate, &parent.join(ALIAS), trace)?;
     let reopened = OpenOptions::new()
         .read(true)
         .write(true)
@@ -815,6 +831,52 @@ fn copy_native(
         "native copy size or modification time differs"
     );
     flush_windows(&reopened, counts, FlushMode::Succeed)
+}
+
+fn check_native_duplicate(
+    counts: &IoCounts,
+    source: &U16CString,
+    alias: &Path,
+    trace: Option<&CopyTrace>,
+) -> Result<()> {
+    let destination = U16CString::from_os_str(alias)?;
+    let [writes, flushes, failed] = device_counts(counts);
+    if let Some(trace) = trace {
+        record(
+            trace,
+            format!("op=duplicate_begin destination={ALIAS} fail_if_exists=true"),
+        );
+    }
+    // The two paths are NUL-terminated and remain live until CopyFileW returns.
+    let copied = unsafe { CopyFileW(source.as_ptr(), destination.as_ptr(), 1) };
+    let code = if copied == 0 {
+        io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or_default() as u32
+    } else {
+        0
+    };
+    let [after_writes, after_flushes, after_failed] = device_counts(counts);
+    if let Some(trace) = trace {
+        record(
+            trace,
+            format!(
+                "op=duplicate_end win32={code} writes={} flushes={} failed_flushes={}",
+                after_writes - writes,
+                after_flushes - flushes,
+                after_failed - failed
+            ),
+        );
+    }
+    anyhow::ensure!(
+        code == ERROR_FILE_EXISTS.0 || code == ERROR_ALREADY_EXISTS.0,
+        "CopyFileW with fail-if-exists on {ALIAS} returned Win32 {code}"
+    );
+    anyhow::ensure!(
+        [after_writes, after_flushes, after_failed] == [writes, flushes, failed],
+        "duplicate CopyFileW caused device writes or flushes"
+    );
+    Ok(())
 }
 
 fn flush_windows(file: &File, counts: &IoCounts, mode: FlushMode) -> Result<FlushObservation> {
