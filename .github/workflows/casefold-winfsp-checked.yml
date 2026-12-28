@@ -10,6 +10,8 @@ on:
       - tests/c_smoke/winfsp_return_copy.py
       - tests/c_smoke/winfsp_probe_link.rs
       - tests/c_smoke/winfsp_probe_host.rs
+      - examples/casefold_copy_reference.rs
+      - tests/support/casefold_content_guest.py
   workflow_dispatch:
     inputs:
       adapter_patch:
@@ -477,10 +479,13 @@ jobs:
             target/debug/examples/casefold_copy_reference --probe-flush
             target/debug/examples/casefold_copy_reference --recover-failed-probe-flush
             target/debug/examples/casefold_copy_reference --native-probe-copy
+            target/debug/examples/casefold_copy_reference --linux-edit-native-copy
           ' 2>&1 | tee "$fixture/windows-compare.log"
           (cd "$fixture" && sha256sum -c probe-reopen.sha256 && sha256sum -c copy-content.sha256 && sha256sum -c copy-timestamp.sha256 && sha256sum -c probe-flush.sha256)
           (cd "$fixture" && sha256sum -c probe-flush-failed-content.sha256)
           (cd "$fixture" && sha256sum -c native-copy.sha256)
+          (cd "$fixture" && sha256sum -c linux-edited-copy.sha256)
+          cmp "$windows/native-copy.img" "$fixture/native-copy.img"
           cmp "$windows/host-flush-failed.img" "$fixture/driver-probe-flush-failed.img"
           python3 tests/c_smoke/winfsp_native_trace.py "$windows" "$fixture" | tee -a "$fixture/windows-compare.log"
           python3 - "$fixture" "$windows" <<'PY'
@@ -517,6 +522,10 @@ jobs:
                   assert observed["finish_refused"] is True and observed["recover"] is True
                   assert (observed["cleanup_writes"], observed["cleanup_flushes"], observed["journal_cursor"]) == (0, 0, 0)
                   images = ["driver-probe-flush-failed.img", "recovered-probe-flush.img"]
+              if operation == "native-copy":
+                  edited = json.loads((fixture / "linux-edited-copy.json").read_text())
+                  assert edited["inode"] == edited["alias_inode"] == inode
+                  images.append("linux-edited-copy.img")
               # The comparator has already verified one group, 4 KiB blocks and 256-byte inodes.
               for name in images:
                   with (fixture / name).open("rb") as image:
@@ -572,6 +581,10 @@ jobs:
             tmp/strict-casefold-copy/native-copy-before.json
             tmp/strict-casefold-copy/native-copy.e2fsck.txt
             tmp/strict-casefold-copy/native-copy.sha256
+            tmp/strict-casefold-copy/linux-edited-copy.json
+            tmp/strict-casefold-copy/linux-edited-copy.img
+            tmp/strict-casefold-copy/linux-edited-copy.e2fsck.txt
+            tmp/strict-casefold-copy/linux-edited-copy.sha256
             tmp/strict-casefold-copy/windows-create-reopen.json
             tmp/strict-casefold-copy/windows-write-payload.json
             tmp/strict-casefold-copy/windows-timestamp-copy.json
@@ -605,7 +618,7 @@ jobs:
           python-version: '3.12'
       - name: Install the WinFsp runtime
         run: choco install winfsp --yes --no-progress
-      - name: Read back the Linux-verified copy in Windows
+      - name: Read back the original and Linux-edited copies in Windows
         id: return-copy
         timeout-minutes: 4
         shell: pwsh
@@ -620,6 +633,11 @@ jobs:
           $env:PATH = "$bin;$env:PATH"
           python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/ext4.exe" `
             "$env:RUNNER_TEMP/winfsp-return-linux" "$evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $edited = Join-Path $evidence 'linux-edit'
+          New-Item -ItemType Directory -Path $edited | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/ext4.exe" `
+            "$env:RUNNER_TEMP/winfsp-return-linux" "$edited" --linux-edit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: always() && steps.return-copy.outcome != 'skipped'

@@ -700,6 +700,36 @@ fn compare_copy_release(dir: &Path, step: CopyRelease) {
 }
 
 #[cfg(unix)]
+fn compare_linux_edit(dir: &Path) {
+    use std::fmt::Write as _;
+
+    let original = dir.join("native-copy.img");
+    let original_counts = check_reference_image(original.to_str().unwrap(), dir, "native-copy");
+    let phase = "linux-edited-copy";
+    let edited = dir.join(format!("{phase}.img"));
+    fs::copy(original, &edited).unwrap();
+    let image = edited.to_str().unwrap();
+    save(
+        dir,
+        "edit-native-copy",
+        guest_kernel_write(image, &content_guest("edit-native-copy")),
+    );
+    let released = fs::read(&edited).unwrap();
+    save(dir, phase, guest_kernel_read(image, &content_guest(phase)));
+    assert_eq!(check_reference_image(image, dir, phase), original_counts);
+    assert!(fs::read(&edited).unwrap() == released);
+
+    let mut hashes = format!("{}  {phase}.img\n", sha256_hex(&released));
+    for extension in ["json", "e2fsck.txt"] {
+        let name = format!("{phase}.{extension}");
+        let bytes = fs::read(dir.join(&name)).unwrap();
+        writeln!(&mut hashes, "{}  {name}", sha256_hex(&bytes)).unwrap();
+    }
+    fs::write(dir.join(format!("{phase}.sha256")), hashes).unwrap();
+    println!("Linux verified the in-place edit by alias on a fresh mount and passed the filesystem checker");
+}
+
+#[cfg(unix)]
 fn main() {
     let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let mode = std::env::args().nth(1);
@@ -811,6 +841,7 @@ fn main() {
         Some("--native-probe-copy") => {
             return compare_copy_release(&dir, CopyRelease::NativeProbeCopy)
         }
+        Some("--linux-edit-native-copy") => return compare_linux_edit(&dir),
         Some("--callback-flush") => return compare_copy_release(&dir, CopyRelease::CallbackFlush),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),

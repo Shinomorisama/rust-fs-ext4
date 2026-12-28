@@ -18,6 +18,8 @@ names = [b"Caf\xc3\xa9", b"Copy-Probe.bin", b"ReadMe"]
 full_payload = bytes((i * 29 + 7) % 256 for i in range(5123))
 payload = full_payload[:4096]
 mtime_ns = 1_700_000_123_456_789_100
+edited_tail = bytes(byte ^ 0xFF for byte in full_payload[4096:])
+edited_mtime_ns = mtime_ns + 1_000_000_000
 
 
 def create_empty(path):
@@ -81,6 +83,18 @@ elif phase == "grow":
 elif phase == "set-mtime":
     with open(alias, "rb") as stream:
         set_mtime(stream.fileno())
+elif phase == "edit-native-copy":
+    with open(alias, "r+b", opener=lambda path, flags: os.open(path, flags | os.O_NOATIME)) as stream:
+        fd = stream.fileno()
+        before = os.fstat(fd)
+        assert before.st_mtime_ns == mtime_ns
+        assert os.pread(fd, len(full_payload) + 1, 0) == full_payload
+        assert os.pwrite(fd, edited_tail, 4096) == len(edited_tail)
+        os.utime(fd, ns=(before.st_atime_ns, edited_mtime_ns))
+        os.fsync(fd)
+        after = os.fstat(fd)
+        assert (after.st_ino, after.st_size, after.st_blocks) == (before.st_ino, before.st_size, before.st_blocks)
+        assert (after.st_atime_ns, after.st_mtime_ns) == (before.st_atime_ns, edited_mtime_ns)
 else:
     content_phase = "full-content" if phase in ("timestamp-input", "timestamp", "copy-timestamp") else phase
     expected, sectors, allocated = {
@@ -88,6 +102,7 @@ else:
         "content": (payload, 8, 1),
         "grown": (bytes(5123), 0, 0),
         "full-content": (full_payload, 16, 2),
+        "linux-edited-copy": (payload + edited_tail, 16, 2),
     }[content_phase]
     # Open the alias first, before enumerating the directory or opening its stored name.
     with open(alias, "rb") as stream:
@@ -127,11 +142,15 @@ else:
         with open(os.path.join(os.path.dirname(os.environ["IMG"]), "timestamp-input.json")) as stream:
             before = json.load(stream)
         assert report == dict(before, mtime_ns=mtime_ns), (report, before)
-    if phase == "copy-timestamp":
+    if phase in ("copy-timestamp", "linux-edited-copy"):
         stem, _ = os.path.splitext(os.environ["IMG"])
+        expected_mtime = mtime_ns
+        if phase == "linux-edited-copy":
+            stem = os.path.join(os.path.dirname(stem), "native-copy")
+            expected_mtime = edited_mtime_ns
         with open(f"{stem}-before.json") as stream:
             before = json.load(stream)
-        assert (exact.st_atime_ns, exact.st_mtime_ns) == (before["atime_ns"], mtime_ns)
+        assert (exact.st_atime_ns, exact.st_mtime_ns) == (before["atime_ns"], expected_mtime)
         assert (through_alias.st_atime_ns, through_alias.st_mtime_ns) == (exact.st_atime_ns, exact.st_mtime_ns)
         report.update(atime_preserved=True, mtime_ns=exact.st_mtime_ns)
     print(json.dumps(report, sort_keys=True))
