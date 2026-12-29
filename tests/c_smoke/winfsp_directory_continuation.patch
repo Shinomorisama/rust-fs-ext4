@@ -1,28 +1,25 @@
 --- a/src/mount.rs
 +++ b/src/mount.rs
-@@ -824,5 +824,9 @@
+@@ -824,5 +824,8 @@
 -            loop {
 +            let trace = std::env::var_os("CASEFOLD_TEST_DIRECTORY_TRACE").is_some()
 +                && matches!(parent_path.as_str(), "/fold_small" | "/fold_indexed");
-+            let mut last = String::new();
-+            let mut count = 0;
++            let mut emitted = Vec::new();
 +            let deferred = loop {
                  let e = unsafe { fs_ext4_dir_next(iter) };
                  if e.is_null() {
 -                    break;
 +                    break None;
                  }
-@@ -867,3 +871,8 @@
+@@ -867,3 +870,6 @@
                      if !dir_info.append_to_buffer(buffer, &mut cursor) {
 -                        break;
 +                        break Some(name.to_owned());
 +                    }
 +                    if trace {
-+                        count += 1;
-+                        last.clear();
-+                        last.push_str(name);
++                        emitted.push(name.to_owned());
                      }
-@@ -895,7 +904,22 @@
+@@ -895,7 +901,23 @@
                  if !dir_info.append_to_buffer(buffer, &mut cursor) {
 -                    break;
 -                }
@@ -30,9 +27,7 @@
 +                    break Some(name.to_owned());
 +                }
 +                if trace {
-+                    count += 1;
-+                    last.clear();
-+                    last.push_str(name);
++                    emitted.push(name.to_owned());
 +                }
 +            };
              unsafe { fs_ext4_dir_close(iter) };
@@ -43,8 +38,11 @@
 +            if trace {
 +                let marker = resume_after.as_deref().unwrap_or("-");
 +                let next = deferred.as_deref().unwrap_or("-");
++                let last = emitted.last().map_or("", String::as_str);
++                let count = emitted.len();
++                let names = emitted.join(",");
 +                eprintln!(
-+                    "casefold-dir parent={parent_path} marker={marker} last={last} deferred={next} count={count} eof={end_marker} bytes={cursor} capacity={}",
++                    "casefold-dir parent={parent_path} marker={marker} last={last} deferred={next} count={count} eof={end_marker} bytes={cursor} capacity={} names={names}",
 +                    buffer.len()
 +                );
 +            }

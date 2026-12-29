@@ -185,14 +185,19 @@ same pinned adapter, library and build inputs. The baseline first
 reproduces the truncated listing on the same released image. The
 scratch build must return all 1,002 names, verify the Unicode alias
 and stored spelling, refuse unaccented `CAFE` and release without an
-image change. Its trace must show continuations after the last emitted
-name and one terminal end marker. The small-directory control must
-complete in one response. The [first CI attempt](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52438044128)
+image change. Its trace must show continuations after consumed names
+and an end marker only after exhausting the iterator. The small-directory
+control must fit in one response. The [first CI attempt](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52438044128)
 stopped when Windows Git rejected a patch context line. The corrected
 patch removes that line and normalizes the checkout's line endings
 before applying it. The scratch executable receipt uses the same
 filename field as the baseline receipt, keeping the raw binary digest.
-This run also replays the digest-verified image
+The [next paired run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52440020048)
+reached successful listing and release, then failed trace validation.
+WinFsp had consumed only part of some responses, so it resumed after
+the consumed marker and requested the remaining entries. The updated
+trace checks those entries and the final Windows listing. This run
+also replays the digest-verified image
 from the recorded listing failure through both builds.
 Exact-source CI is pending at push. Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-directory-continuation/`.

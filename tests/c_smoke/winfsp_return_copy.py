@@ -107,7 +107,7 @@ def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str]
     return expected
 
 
-def check_continuation(log: Path, parent: str, visible_names: int):
+def check_continuation(log: Path, parent: str, visible_names: list[str]):
     prefix = f"casefold-dir parent=/{parent} "
     pages = [
         dict(field.split("=", 1) for field in line.removeprefix(prefix).split())
@@ -115,17 +115,29 @@ def check_continuation(log: Path, parent: str, visible_names: int):
         if line.startswith(prefix)
     ]
     require(pages and pages[0]["marker"] == "-", "Missing initial WinFsp directory response")
+    emitted = [page["names"].split(",") if page["names"] else [] for page in pages]
+    for page, names in zip(pages, emitted, strict=True):
+        require(page["count"] == str(len(names)) and page["last"] == (names[-1] if names else ""),
+                "WinFsp response trace does not match its entries")
+        require(page["deferred"] == "-" or page["eof"] == "false", "A full WinFsp response ended enumeration")
     require(
-        len(pages) > 1 if parent == "fold_indexed" else len(pages) == 1,
-        "Unexpected WinFsp directory response count",
+        any(page["deferred"] != "-" for page in pages) == (parent == "fold_indexed"),
+        "Unexpected WinFsp directory response capacity",
     )
-    for page, following in zip(pages, pages[1:]):
+    consumed = []
+    for names, following, following_names in zip(emitted, pages[1:], emitted[1:]):
+        marker = following["marker"]
+        require(marker in names, "WinFsp resumed after a name outside the preceding response")
+        boundary = names.index(marker) + 1
+        consumed.extend(names[:boundary])
+        overlap = min(len(names) - boundary, len(following_names))
         require(
-            page["eof"] == "false" and page["deferred"] != "-" and following["marker"] == page["last"],
-            "WinFsp did not resume a full response after its last entry",
+            following_names[:overlap] == names[boundary:boundary + overlap],
+            "WinFsp did not resume with the entries following its marker",
         )
     require(pages[-1]["eof"] == "true" and pages[-1]["deferred"] == "-", "Missing terminal directory marker")
-    require(sum(int(page["count"]) for page in pages) == visible_names + 2, "Wrong count including dot entries")
+    consumed.extend(emitted[-1])
+    require(sorted(consumed) == sorted([".", "..", *visible_names]), "Consumed WinFsp entries differ from the listing")
     return pages
 
 
@@ -199,9 +211,11 @@ def return_copy(
         report["observed_cutoff"] = True
     if image_source:
         report["image_source"] = image_source
-    if os.environ.get("CASEFOLD_TEST_DIRECTORY_TRACE") and unicode_case:
-        report["directory_responses"] = check_continuation(output / "mount.log", parent_name, len(names))
-    (output / "return.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    try:
+        if os.environ.get("CASEFOLD_TEST_DIRECTORY_TRACE") and unicode_case:
+            report["directory_responses"] = check_continuation(output / "mount.log", parent_name, names)
+    finally:
+        (output / "return.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print("Verified alias-first Windows readback and byte-identical read-only release")
 
 

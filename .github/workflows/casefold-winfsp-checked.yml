@@ -701,7 +701,7 @@ jobs:
           python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" "$image" "$small" --unicode-alias
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Replay the exact image from the recorded listing failure
-        if: github.event.before == 'a23fd4ba068cf3e368dc8cbb8143e8680f92f42a'
+        if: github.event.before == '0bf572300fc69dc7d69d21b7163442074082e0ff'
         timeout-minutes: 4
         shell: bash
         env:
