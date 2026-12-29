@@ -1,7 +1,6 @@
 --- a/src/mount.rs
 +++ b/src/mount.rs
-@@ -823,6 +823,10 @@
-
+@@ -824,5 +824,9 @@
 -            loop {
 +            let trace = std::env::var_os("CASEFOLD_TEST_DIRECTORY_TRACE").is_some()
 +                && matches!(parent_path.as_str(), "/fold_small" | "/fold_indexed");

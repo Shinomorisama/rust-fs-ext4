@@ -187,8 +187,11 @@ scratch build must return all 1,002 names, verify the Unicode alias
 and stored spelling, refuse unaccented `CAFE` and release without an
 image change. Its trace must show continuations after the last emitted
 name and one terminal end marker. The small-directory control must
-complete in one response. The first checkpoint push also replays the
-digest-verified image from the recorded failure through both builds.
+complete in one response. The [first CI attempt](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52438044128)
+stopped when Windows Git rejected a patch context line. The corrected
+patch removes that line and normalizes the checkout's line endings
+before applying it. This run also replays the digest-verified image
+from the recorded listing failure through both builds.
 Exact-source CI is pending at push. Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-directory-continuation/`.
 

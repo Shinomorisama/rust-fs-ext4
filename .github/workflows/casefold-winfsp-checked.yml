@@ -243,11 +243,11 @@ jobs:
         run: |
           set -euo pipefail
           evidence="$(cygpath -u "$RUNNER_TEMP")/winfsp-probe-build"
-          patch=../../probe-source/tests/c_smoke/winfsp_directory_continuation.patch
           mkdir -p "$evidence/dir-continuation"
+          patch="$evidence/dir-continuation/adapter.patch"
+          tr -d '\r' < ../../probe-source/tests/c_smoke/winfsp_directory_continuation.patch > "$patch"
           git apply --check "$patch"
           git apply "$patch"
-          cp "$patch" "$evidence/dir-continuation/adapter.patch"
           cp "$evidence/source.txt" "$evidence/dir-continuation/source.txt"
           printf 'Directory continuation scratch patch %s\n' "$(sha256sum "$patch" | cut -d' ' -f1)" >> "$evidence/dir-continuation/source.txt"
           cargo build --release --locked --bin ext4 \
@@ -697,7 +697,7 @@ jobs:
           python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" "$image" "$small" --unicode-alias
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Replay the exact image from the recorded listing failure
-        if: github.event.before == '105e973e38973f2f9b823dd0cc4d4d4d914adbaf'
+        if: github.event.before == 'a58035cf6d170a73b05a19bc9cdb50976dc22e8c'
         timeout-minutes: 4
         shell: bash
         env:
