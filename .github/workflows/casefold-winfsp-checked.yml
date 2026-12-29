@@ -255,7 +255,11 @@ jobs:
             2>&1 | tee "$evidence/dir-continuation/build.log"
           git diff --exit-code -- Cargo.lock
           cp target/x86_64-pc-windows-gnullvm/release/ext4.exe "$evidence/dir-continuation/ext4.exe"
-          (cd "$evidence/dir-continuation" && sha256sum ext4.exe > exe.sha256)
+          (
+            cd "$evidence/dir-continuation"
+            hash="$(sha256sum ext4.exe | cut -d' ' -f1)"
+            printf '%s  ext4.exe\n' "$hash" > exe.sha256
+          )
           git apply --reverse "$patch"
 
       - name: Verify, open and release the disposable probe image
@@ -697,7 +701,7 @@ jobs:
           python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" "$image" "$small" --unicode-alias
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Replay the exact image from the recorded listing failure
-        if: github.event.before == 'a58035cf6d170a73b05a19bc9cdb50976dc22e8c'
+        if: github.event.before == 'a23fd4ba068cf3e368dc8cbb8143e8680f92f42a'
         timeout-minutes: 4
         shell: bash
         env:
@@ -707,7 +711,7 @@ jobs:
           scratch="$(cygpath -u "$RUNNER_TEMP")"
           archive="$scratch/indexed-listing-replay.zip"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18108616163/zip" > "$archive"
-          printf '%s  %s\n' 84915728114e80aead45ef31d12784d2ef9a585c11e24c34082e773b9b952050 "$archive" | sha256sum -c -
+          printf '%s *%s\n' 84915728114e80aead45ef31d12784d2ef9a585c11e24c34082e773b9b952050 "$archive" | sha256sum -c -
           python -m zipfile -e "$archive" "$scratch/indexed-listing-replay"
           program_files="$(python -c 'import os; print(os.environ["ProgramFiles(x86)"], end="")')"
           export PATH="$(cygpath -u "$program_files/WinFsp/bin"):$PATH"

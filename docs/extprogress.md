@@ -190,7 +190,9 @@ name and one terminal end marker. The small-directory control must
 complete in one response. The [first CI attempt](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52438044128)
 stopped when Windows Git rejected a patch context line. The corrected
 patch removes that line and normalizes the checkout's line endings
-before applying it. This run also replays the digest-verified image
+before applying it. The scratch executable receipt uses the same
+filename field as the baseline receipt, keeping the raw binary digest.
+This run also replays the digest-verified image
 from the recorded listing failure through both builds.
 Exact-source CI is pending at push. Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-directory-continuation/`.
