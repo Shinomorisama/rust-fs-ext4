@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from hashlib import sha256 as hash_bytes
 from pathlib import Path
+from struct import unpack_from
 from tempfile import TemporaryDirectory
 
 from winfsp_checked import COPY_PAYLOAD, DRIVE, DRIVE_MASK, TRACE_MTIME_NS, mounted, require, sha256
@@ -19,9 +20,7 @@ ORDINARY_PAYLOADS = {"ReadMe": b"ordinary mixed case\n", "README": b"ordinary up
 CASEFOLD_REFUSAL = "unsupported INCOMPAT features: 0x00020000"
 
 
-def checked_inputs(
-    executable: Path, comparison: Path, source: str, linux_edit: bool = False, image_source: str | None = None
-):
+def checked_build(executable: Path, comparison: Path, source: str, image_source: str | None = None) -> str:
     build = executable.parent
     require(
         (comparison / "source-commit.txt").read_text(encoding="utf-8").strip() == (image_source or source)
@@ -33,6 +32,13 @@ def checked_inputs(
         (build / "exe.sha256").read_text(encoding="utf-8").split() == [executable_digest, "ext4.exe"],
         "Windows executable digest mismatch",
     )
+    return executable_digest
+
+
+def checked_inputs(
+    executable: Path, comparison: Path, source: str, linux_edit: bool = False, image_source: str | None = None
+):
+    executable_digest = checked_build(executable, comparison, source, image_source)
     image = comparison / "native-copy.img"
     require(image.stat().st_size == 64 * 1024 * 1024, "Unexpected native-copy image length")
     image_digest = sha256(image)
@@ -93,6 +99,10 @@ def checked_name_report(comparison: Path, image_digest: str, case: str):
 
 def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str], case: str = "unicode-alias"):
     expected = checked_name_report(comparison, image_digest, case)
+    return check_unicode_report(expected, names, case)
+
+
+def check_unicode_report(expected, names: list[str] | None, case: str):
     if case == "unicode-alias-indexed":
         names = sorted([UNICODE_STORED, "ReadMe"] + [
             f"File_{number:04d}_casefold_payload.txt" for number in range(1000)
@@ -114,6 +124,35 @@ def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str]
         "Linux Unicode alias report does not match the reference entry",
     )
     return expected
+
+
+def checked_non_strict_inputs(executable: Path, comparison: Path, source: str):
+    executable_digest = checked_build(executable, comparison, source)
+    image = comparison / "fixture.img"
+    require(image.stat().st_size == 64 * 1024 * 1024, "Unexpected non-strict fixture length")
+    image_digest = sha256(image)
+    report = comparison / "unicode-alias-indexed.json"
+    checker = comparison / "non-strict.e2fsck.txt"
+    manifest = dict(
+        line.split()[::-1]
+        for line in (comparison / "unicode-alias-indexed.sha256").read_text(encoding="utf-8").splitlines()
+    )
+    require(
+        manifest == {image.name: image_digest, report.name: sha256(report), checker.name: sha256(checker)},
+        "Non-strict Linux fixture or report digest mismatch",
+    )
+    with image.open("rb") as stream:
+        stream.seek(1024)
+        superblock = stream.read(1024)
+    require(
+        unpack_from("<H", superblock, 0x38) == (0xEF53,)
+        and unpack_from("<I", superblock, 0x18) == (2,)
+        and unpack_from("<III", superblock, 0x5C) == (0x24, 0x200C2, 0x40B)
+        and unpack_from("<HH", superblock, 0x27C) == (1, 0),
+        "Expected the 4 KiB non-strict Unicode 12.1 casefold profile",
+    )
+    expected = check_unicode_report(json.loads(report.read_text(encoding="utf-8")), None, "unicode-alias-indexed")
+    return image, image_digest, executable_digest, expected
 
 
 def checked_ordinary_inputs(comparison: Path, image_digest: str):
@@ -190,9 +229,13 @@ def check_refusal(returncode: int, transcript: str, drives: int, before: str, af
     require(after == before, "Public writable mount attempt changed the image")
 
 
-def verify_public_mount(executable: Path, comparison: Path, output: Path, source: str) -> None:
-    image, image_digest, executable_digest, native, _ = checked_inputs(executable, comparison, source)
-    expected = checked_unicode_inputs(comparison, image_digest, native["names"], "unicode-alias-indexed")
+def verify_public_mount(executable: Path, comparison: Path, output: Path, source: str, non_strict: bool) -> None:
+    if non_strict:
+        image, image_digest, executable_digest, expected = checked_non_strict_inputs(executable, comparison, source)
+    else:
+        image, image_digest, executable_digest, native, _ = checked_inputs(executable, comparison, source)
+        expected = checked_unicode_inputs(comparison, image_digest, native["names"], "unicode-alias-indexed")
+    profile = "non-strict-4k" if non_strict else "strict-4k"
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     with TemporaryDirectory(dir=output) as work:
         disposable = Path(work) / image.name
@@ -214,6 +257,7 @@ def verify_public_mount(executable: Path, comparison: Path, output: Path, source
         print(transcript, end="", flush=True)
         (output / "refusal.json").write_text(json.dumps({
             "source": source,
+            "profile": profile,
             "executable_sha256": executable_digest,
             "image_sha256": image_digest,
             "refused_sha256": refused_digest,
@@ -241,6 +285,7 @@ def verify_public_mount(executable: Path, comparison: Path, output: Path, source
         (output / "alias.bin").write_bytes(payload)
         (output / "return.json").write_text(json.dumps({
             "source": source,
+            "profile": profile,
             "executable_sha256": executable_digest,
             "image_sha256": image_digest,
             "released_sha256": released_digest,
@@ -378,10 +423,13 @@ if __name__ == "__main__":
     modes.add_argument("--unicode-alias", dest="unicode_case", action="store_const", const="unicode-alias")
     modes.add_argument("--unicode-alias-indexed", dest="unicode_case", action="store_const", const="unicode-alias-indexed")
     parser.add_argument("--expect-cutoff", action="store_true")
+    parser.add_argument("--non-strict", action="store_true", help="Use the generated non-strict public mount fixture")
     parser.add_argument("--image-source", help="Recorded source revision of a replayed fixture")
     args = parser.parse_args()
     if args.expect_cutoff and args.unicode_case != "unicode-alias-indexed":
         parser.error("--expect-cutoff requires --unicode-alias-indexed")
+    if args.non_strict and not args.verify_public_mount:
+        parser.error("--non-strict requires --verify-public-mount")
     executable = args.executable.resolve(strict=True)
     comparison = args.comparison.resolve(strict=True)
     output = args.output.resolve(strict=True)
@@ -389,7 +437,7 @@ if __name__ == "__main__":
     if args.ordinary_siblings:
         return_ordinary(executable, comparison, output, source)
     elif args.verify_public_mount:
-        verify_public_mount(executable, comparison, output, source)
+        verify_public_mount(executable, comparison, output, source, args.non_strict)
     else:
         return_copy(executable, comparison, output, source, args.linux_edit, args.unicode_case,
                     args.expect_cutoff, args.image_source)

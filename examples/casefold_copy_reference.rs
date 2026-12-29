@@ -95,15 +95,16 @@ fn save(dir: &Path, name: &str, output: Output) {
 
 #[cfg(unix)]
 fn check_reference_image(image: &str, dir: &Path, phase: &str) -> (u64, u32, u32, u32) {
-    check_reference_image_with_state(image, dir, phase, fs_ext4::superblock::EXT4_VALID_FS)
+    check_reference_profile(image, dir, phase, fs_ext4::superblock::EXT4_VALID_FS, 1)
 }
 
 #[cfg(unix)]
-fn check_reference_image_with_state(
+fn check_reference_profile(
     image: &str,
     dir: &Path,
     phase: &str,
     expected_state: u16,
+    encoding_flags: u16,
 ) -> (u64, u32, u32, u32) {
     let report = oracle("e2fsck").args(["-fn", image]).judged();
     fs::write(dir.join(format!("{phase}.e2fsck.txt")), report.report()).unwrap();
@@ -121,7 +122,7 @@ fn check_reference_image_with_state(
     );
     assert_eq!(
         (sb.encoding_id().unwrap(), sb.encoding_flags().unwrap()),
-        (1, 1)
+        (1, encoding_flags)
     );
     assert_eq!(sb.state, expected_state);
     assert!(fs.csum.verify_superblock(&sb.raw));
@@ -147,6 +148,46 @@ fn content_guest(phase: &str) -> String {
 }
 
 #[cfg(unix)]
+fn populate_reference(dir: &Path, image: &str, strict: bool) {
+    casefold_fixture_format::format_casefold_fixture(image, 4096, strict);
+    let populate = format!(
+        "python3 - populate <<'CASEFOLD_PY'\n{}\nCASEFOLD_PY\n",
+        include_str!("../tests/casefold_fixture_guest.py")
+    );
+    save(dir, "populate", guest_kernel_write(image, &populate));
+}
+
+#[cfg(unix)]
+fn non_strict_reference(dir: &Path) {
+    use std::fmt::Write as _;
+
+    let path = dir.join("fixture.img");
+    let image = path.to_str().unwrap();
+    populate_reference(dir, image, false);
+    let released = fs::read(&path).unwrap();
+    let alias = "unicode-alias-indexed";
+    save(dir, alias, guest_kernel_read(image, &content_guest(alias)));
+    check_reference_profile(
+        image,
+        dir,
+        "non-strict",
+        fs_ext4::superblock::EXT4_VALID_FS,
+        0,
+    );
+    assert!(fs::read(&path).unwrap() == released);
+
+    let mut manifest = format!("{}  fixture.img\n", sha256_hex(&released));
+    for name in ["unicode-alias-indexed.json", "non-strict.e2fsck.txt"] {
+        let digest = sha256_hex(&fs::read(dir.join(name)).unwrap());
+        writeln!(&mut manifest, "{digest}  {name}").unwrap();
+    }
+    fs::write(dir.join("unicode-alias-indexed.sha256"), manifest).unwrap();
+    println!(
+        "Linux verified the non-strict Unicode 12.1 profile, indexed alias, and unchanged image"
+    );
+}
+
+#[cfg(unix)]
 fn content_reference(dir: &Path) {
     let base = dir.join("fixture.img");
     let empty = dir.join("empty.img");
@@ -154,12 +195,7 @@ fn content_reference(dir: &Path) {
     let base = base.to_str().unwrap();
     let empty = empty.to_str().unwrap();
     let content = content.to_str().unwrap();
-    casefold_fixture_format::format_casefold_fixture(base, 4096, true);
-    let populate = format!(
-        "python3 - populate <<'CASEFOLD_PY'\n{}\nCASEFOLD_PY\n",
-        include_str!("../tests/casefold_fixture_guest.py")
-    );
-    save(dir, "populate", guest_kernel_write(base, &populate));
+    populate_reference(dir, base, true);
     fs::copy(base, empty).unwrap();
     save(
         dir,
@@ -430,11 +466,12 @@ fn recover_driver_content(dir: &Path, recovery: ContentRecovery) {
         | ContentRecovery::FailedProbeFlush => dirty.state,
         _ => fs_ext4::superblock::EXT4_VALID_FS,
     };
-    let (blocks, inodes, group_blocks, group_inodes) = check_reference_image_with_state(
+    let (blocks, inodes, group_blocks, group_inodes) = check_reference_profile(
         recovered,
         dir,
         &format!("recovered-{phase}"),
         expected_state,
+        1,
     );
     assert_eq!(
         (blocks, inodes),
@@ -755,8 +792,13 @@ fn compare_linux_edit(dir: &Path) {
 
 #[cfg(unix)]
 fn main() {
-    let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let mode = std::env::args().nth(1);
+    if mode.as_deref() == Some("--non-strict-reference") {
+        let dir = Path::new("tmp/non-strict-casefold");
+        fs::create_dir_all(dir).unwrap();
+        return non_strict_reference(&fs::canonicalize(dir).unwrap());
+    }
+    let dir = fs::canonicalize("tmp/strict-casefold-copy").unwrap();
     let (kind, phase) = match mode.as_deref() {
         Some("--content-reference") => return content_reference(&dir),
         Some("--prepare-ownership-occupancy") => return prepare_ownership_occupancy(&dir),

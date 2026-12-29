@@ -12,7 +12,9 @@ on:
       - tests/c_smoke/winfsp_probe_link.rs
       - tests/c_smoke/winfsp_probe_host.rs
       - examples/casefold_copy_reference.rs
+      - tests/casefold_fixture_guest.py
       - tests/support/casefold_content_guest.py
+      - tests/support/casefold_fixture_format.rs
   workflow_dispatch:
     inputs:
       adapter_patch:
@@ -61,14 +63,18 @@ jobs:
           evidence=tmp/winfsp-probe-fixture
           mkdir -p "$evidence" tmp/strict-casefold-copy
           cargo build --locked --example casefold_copy_reference
-          ../fs-linux-test-harness/scripts/vm.sh session "$PWD/target/debug/examples/casefold_copy_reference" --content-reference \
-            2>&1 | tee "$evidence/prepare.log"
+          ../fs-linux-test-harness/scripts/vm.sh session bash -euo pipefail -c '
+            target/debug/examples/casefold_copy_reference --content-reference
+            target/debug/examples/casefold_copy_reference --non-strict-reference
+          ' 2>&1 | tee "$evidence/prepare.log"
           cp tmp/strict-casefold-copy/fixture.img "$evidence/fixture.img"
           cp tmp/strict-casefold-copy/empty.json "$evidence/empty.json"
           git rev-parse HEAD > "$evidence/source-commit.txt"
           git -C ../fs-linux-test-harness rev-parse HEAD > "$evidence/harness-commit.txt"
           cp test-disks/casefold-oracle-profile.json "$evidence/oracle-profile.json"
           (cd "$evidence" && sha256sum fixture.img > fixture.sha256)
+          (cd tmp/non-strict-casefold && sha256sum -c unicode-alias-indexed.sha256)
+          cp "$evidence"/{source-commit.txt,harness-commit.txt,oracle-profile.json} tmp/non-strict-casefold/
       - name: Verify fixture VM shutdown
         if: always() && steps.fixture.outcome != 'skipped'
         run: |
@@ -81,6 +87,12 @@ jobs:
         with:
           name: winfsp-copy-probe-fixture
           path: tmp/winfsp-probe-fixture/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winfsp-non-strict-fixture
+          path: tmp/non-strict-casefold/
           if-no-files-found: error
           retention-days: 30
 
@@ -649,6 +661,10 @@ jobs:
         with:
           name: winfsp-copy-probe-comparison
           path: ${{ runner.temp }}/winfsp-return-linux/
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-non-strict-fixture
+          path: ${{ runner.temp }}/winfsp-return-non-strict/
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -730,6 +746,20 @@ jobs:
             python tests/c_smoke/winfsp_return_copy.py $exe $image $output --verify-public-mount
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Verify public mounts on the populated non-strict image
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          $build = "$env:RUNNER_TEMP/winfsp-return-build"
+          $image = "$env:RUNNER_TEMP/winfsp-return-non-strict"
+          $evidence = "$env:RUNNER_TEMP/winfsp-return-evidence/public-mount-non-strict"
+          New-Item -ItemType Directory -Path "$evidence/pinned", "$evidence/scratch" | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" $image "$evidence/pinned" --verify-public-mount --non-strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" $image "$evidence/scratch" --verify-public-mount --non-strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stage the image from the recorded listing failure
         if: github.event.before == 'b1a4cb6c0ade84513b43a6b16e54d94609fc56ba'
         timeout-minutes: 4
