@@ -1,4 +1,4 @@
-"""Read a Linux-verified native copy on a fresh Windows WinFsp mount."""
+"""Read Linux-verified files on fresh Windows WinFsp mounts."""
 
 import argparse
 import ctypes
@@ -8,6 +8,10 @@ from hashlib import sha256 as hash_bytes
 from pathlib import Path
 
 from winfsp_checked import COPY_PAYLOAD, DRIVE, TRACE_MTIME_NS, mounted, require, sha256
+
+UNICODE_ALIAS = "CAFE\u0301"
+UNICODE_STORED = "Caf\u00e9"
+UNICODE_PAYLOAD = b"casefold composed Unicode payload\n"
 
 
 def checked_inputs(executable: Path, comparison: Path, source: str, linux_edit: bool = False):
@@ -67,24 +71,66 @@ def checked_inputs(executable: Path, comparison: Path, source: str, linux_edit: 
     return image, image_digest, executable_digest, expected, payload
 
 
-def return_copy(executable: Path, comparison: Path, output: Path, source: str, linux_edit: bool) -> None:
+def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str]):
+    report = comparison / "unicode-alias.json"
+    manifest = dict(
+        line.split()[::-1]
+        for line in (comparison / "unicode-alias.sha256").read_text(encoding="utf-8").splitlines()
+    )
+    require(
+        manifest == {"native-copy.img": image_digest, report.name: sha256(report)},
+        "Unicode report or Linux-verified image digest mismatch",
+    )
+    expected = json.loads(report.read_text(encoding="utf-8"))
+    require(
+        expected["alias_opened_first"] == UNICODE_ALIAS
+        and expected["stored_name"] == UNICODE_STORED
+        and expected["names"] == names
+        and UNICODE_STORED in names
+        and UNICODE_ALIAS not in names
+        and expected["size"] == len(UNICODE_PAYLOAD)
+        and expected["payload_sha256"] == hash_bytes(UNICODE_PAYLOAD).hexdigest()
+        and expected["inode"] == expected["alias_inode"]
+        and expected["unaccented_absent"] is True,
+        "Linux Unicode alias report does not match the reference entry",
+    )
+    return expected
+
+
+def return_copy(
+    executable: Path, comparison: Path, output: Path, source: str, linux_edit: bool, unicode_alias: bool = False
+) -> None:
     image, image_digest, executable_digest, expected, expected_payload = checked_inputs(
         executable, comparison, source, linux_edit
     )
+    alias_name, stored_name = "copy-probe.bin", "Copy-Probe.bin"
+    if unicode_alias:
+        expected = checked_unicode_inputs(comparison, image_digest, expected["names"])
+        expected_payload = UNICODE_PAYLOAD
+        alias_name, stored_name = UNICODE_ALIAS, UNICODE_STORED
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     command = [str(executable), "mount", str(image), "--drive", DRIVE, "--ro"]
     with mounted(kernel, command, "RO", output / "mount.log") as root:
         parent = root / "fold_small"
-        with (parent / "copy-probe.bin").open("rb") as alias:
+        with (parent / alias_name).open("rb") as alias:
             payload = alias.read()
             observed = os.fstat(alias.fileno())
         require(payload == expected_payload, "Windows alias readback differs from the expected bytes")
-        require(observed.st_mtime_ns == expected["mtime_ns"], "Windows modification time differs")
+        if "mtime_ns" in expected:
+            require(observed.st_mtime_ns == expected["mtime_ns"], "Windows modification time differs")
         names = sorted(entry.name for entry in parent.iterdir())
         require(names == expected["names"], f"Windows stored directory names differ: {names}")
-        with (parent / "Copy-Probe.bin").open("rb") as stored:
+        with (parent / stored_name).open("rb") as stored:
             require(os.fstat(stored.fileno()).st_ino == observed.st_ino == expected["inode"],
                     "Windows alias or stored spelling resolved to a different inode")
+            require(stored.read() == payload, "Windows stored spelling returned different bytes")
+        if unicode_alias:
+            try:
+                (parent / "CAFE").stat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise RuntimeError("Windows resolved the unaccented name")
     released_digest = sha256(image)
     require(released_digest == image_digest, "Windows read-only release changed the Linux-verified image")
     (output / "alias.bin").write_bytes(payload)
@@ -94,13 +140,15 @@ def return_copy(executable: Path, comparison: Path, output: Path, source: str, l
         "image_sha256": image_digest,
         "released_sha256": released_digest,
         "drive_removed": True,
-        "alias_opened_first": "copy-probe.bin",
+        "alias_opened_first": alias_name,
         "names": names,
         "inode": observed.st_ino,
         "size": observed.st_size,
         "mtime_ns": observed.st_mtime_ns,
         "payload_sha256": hash_bytes(payload).hexdigest(),
     }
+    if unicode_alias:
+        report.update(stored_name=stored_name, alias_inode=observed.st_ino, unaccented_absent=True)
     (output / "return.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print("Verified alias-first Windows readback and byte-identical read-only release")
 
@@ -110,7 +158,9 @@ if __name__ == "__main__":
     parser.add_argument("executable", type=Path)
     parser.add_argument("comparison", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--linux-edit", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--linux-edit", action="store_true")
+    modes.add_argument("--unicode-alias", action="store_true")
     args = parser.parse_args()
     return_copy(args.executable.resolve(strict=True), args.comparison.resolve(strict=True),
-                args.output.resolve(strict=True), os.environ["GITHUB_SHA"], args.linux_edit)
+                args.output.resolve(strict=True), os.environ["GITHUB_SHA"], args.linux_edit, args.unicode_alias)

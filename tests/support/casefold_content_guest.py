@@ -83,6 +83,31 @@ elif phase == "grow":
 elif phase == "set-mtime":
     with open(alias, "rb") as stream:
         set_mtime(stream.fileno())
+elif phase == "unicode-alias":
+    unicode_alias = b"CAFE\xcc\x81"
+    unicode_stored = b"Caf\xc3\xa9"
+    with open(parent + b"/" + unicode_alias, "rb") as stream:
+        actual = stream.read()
+        through_alias = os.fstat(stream.fileno())
+    with open(parent + b"/" + unicode_stored, "rb") as stream:
+        exact = os.fstat(stream.fileno())
+        assert stream.read() == actual == b"casefold composed Unicode payload\n"
+    assert stat.S_ISREG(exact.st_mode) and exact.st_nlink == 1
+    assert through_alias.st_ino == exact.st_ino
+    assert through_alias.st_size == exact.st_size == len(actual)
+    listed = sorted(os.listdir(parent))
+    assert listed == names
+    assert outcome(lambda: os.stat(parent + b"/CAFE")) == errno.ENOENT
+    print(json.dumps({
+        "alias_opened_first": unicode_alias.decode(),
+        "stored_name": unicode_stored.decode(),
+        "names": [name.decode() for name in listed],
+        "inode": exact.st_ino,
+        "alias_inode": through_alias.st_ino,
+        "size": exact.st_size,
+        "payload_sha256": hashlib.sha256(actual).hexdigest(),
+        "unaccented_absent": True,
+    }, sort_keys=True))
 elif phase == "edit-native-copy":
     with open(alias, "r+b", opener=lambda path, flags: os.open(path, flags | os.O_NOATIME)) as stream:
         fd = stream.fileno()

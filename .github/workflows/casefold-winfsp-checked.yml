@@ -484,6 +484,7 @@ jobs:
           (cd "$fixture" && sha256sum -c probe-reopen.sha256 && sha256sum -c copy-content.sha256 && sha256sum -c copy-timestamp.sha256 && sha256sum -c probe-flush.sha256)
           (cd "$fixture" && sha256sum -c probe-flush-failed-content.sha256)
           (cd "$fixture" && sha256sum -c native-copy.sha256)
+          (cd "$fixture" && sha256sum -c unicode-alias.sha256)
           (cd "$fixture" && sha256sum -c linux-edited-copy.sha256)
           cmp "$windows/native-copy.img" "$fixture/native-copy.img"
           cmp "$windows/host-flush-failed.img" "$fixture/driver-probe-flush-failed.img"
@@ -581,6 +582,8 @@ jobs:
             tmp/strict-casefold-copy/native-copy-before.json
             tmp/strict-casefold-copy/native-copy.e2fsck.txt
             tmp/strict-casefold-copy/native-copy.sha256
+            tmp/strict-casefold-copy/unicode-alias.json
+            tmp/strict-casefold-copy/unicode-alias.sha256
             tmp/strict-casefold-copy/linux-edited-copy.json
             tmp/strict-casefold-copy/linux-edited-copy.img
             tmp/strict-casefold-copy/linux-edited-copy.e2fsck.txt
@@ -638,6 +641,11 @@ jobs:
           New-Item -ItemType Directory -Path $edited | Out-Null
           python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/ext4.exe" `
             "$env:RUNNER_TEMP/winfsp-return-linux" "$edited" --linux-edit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $unicode = Join-Path $evidence 'unicode-alias'
+          New-Item -ItemType Directory -Path $unicode | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/ext4.exe" `
+            "$env:RUNNER_TEMP/winfsp-return-linux" "$unicode" --unicode-alias
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: always() && steps.return-copy.outcome != 'skipped'

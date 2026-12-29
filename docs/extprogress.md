@@ -12,15 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · cold-read a non-ASCII alias on Windows and Linux.**
-Confirm the exact-source [native duplicate refusal](#native-copy-refuses-the-case-alias-duplicate).
+**Next `do next` · cold-read a non-ASCII alias from a populated index on Windows and Linux.**
+Confirm the exact-source [linear-directory Unicode alias result](#windows-and-linux-read-the-same-unicode-alias).
 If that check fails, resolve its first demonstrated failure before continuing.
-Use the existing `Café` entry in the checked image to test an uppercase
-decomposed spelling on fresh read-only Linux and Windows mounts. Open
-that alias before enumerating the directory. Compare bytes, both inode
-reports and the original stored name. Verify that both releases leave
-the image digest unchanged. Keep public casefold writes blocked and
-stop after this control.
+Reuse the [Stage 0 fixture](CASEFOLD-STAGE0.md) with the populated
+`fold_indexed` directory. Validate its directory index and check the
+uppercase decomposed alias before enumeration on fresh read-only Linux
+and Windows mounts. Compare content, inode and stored name, then confirm
+the image digest survives both releases. Keep public casefold writes
+blocked and stop after this indexed read control.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -43,11 +43,11 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
 | 1 | Recognize filesystem and directory policy | The private checked mount validates the clean strict profile and releases it byte-identically in the Linux VM. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
-| 3 | Find the actual stored entry | Supported linear and indexed lookups work. Windows opened an ASCII alias read-only. Verify identity across open handles and name changes. |
+| 3 | Find the actual stored entry | Supported linear and indexed lookups work in Linux. Windows opened an ASCII alias read-only. The linear Unicode alias comparison is pending at push. Verify identity across open handles and name changes. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW` passed with independent Linux verification, and fresh Windows readback saw the Linux edit. Native duplicate refusal is pending at push. Non-ASCII Windows aliases, other copy applications and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW` and duplicate refusal passed with independent Linux verification, and fresh Windows readback saw the Linux edit. The Unicode alias comparison is pending at push. Indexed Windows aliases, other copy applications and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -176,6 +176,22 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows and Linux read the same Unicode alias
+
+The pinned Linux VM makes a fresh read-only mount of the released Windows
+copy. It opens `CAFE` followed by U+0301 before reading the original
+`Café` spelling or listing the directory. Both paths must return the
+fixture payload and the same inode. The directory listing must preserve
+the composed spelling and the unaccented name must fail lookup. The
+non-repairing filesystem check and unchanged image digest are required.
+
+A fresh read-only Windows mount uses the same image and Linux report.
+It checks the Unicode alias first, then the stored name, exact payload,
+inode and absence of the unaccented name. Drive removal and an unchanged
+image digest are required. The original and Linux-edited copy readbacks
+remain in the workflow. Exact-source CI is pending at push. Local evidence
+is under `casefold-evidence/checked-recovery-admission/winfsp-unicode-alias/`.
+
 ### Native copy refuses the case alias duplicate
 
 The private WinFsp test creates the original copy, then uses `CopyFileW`
@@ -189,7 +205,12 @@ The mounted probe reopens the original file through the alias and flushes
 and releases it. The pinned Linux VM checks its exact bytes, original
 name, inode, generation, modification time and allocation. Independent
 filesystem checks and both Windows readback cases remain required.
-Exact-source CI is pending at push. Local evidence is under
+Source `830395c` passed [WinFsp integration](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52409877760)
+and [full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52409877763).
+The Windows trace in artifact **18096304984** records the name collision,
+Win32 error 80 and zero writes or flushes. Cold Linux artifact **18098931024**
+verified the original 5,123 bytes, exact modification time and generation
+4729 for inode 1021. Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-native-duplicate/`.
 
 ### Windows reads a Linux edit
