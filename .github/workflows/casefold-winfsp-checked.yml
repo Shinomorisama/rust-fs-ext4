@@ -8,6 +8,7 @@ on:
       - tests/c_smoke/winfsp_checked.py
       - tests/c_smoke/winfsp_native_trace.py
       - tests/c_smoke/winfsp_return_copy.py
+      - tests/c_smoke/winfsp_directory_continuation.patch
       - tests/c_smoke/winfsp_probe_link.rs
       - tests/c_smoke/winfsp_probe_host.rs
       - examples/casefold_copy_reference.rs
@@ -234,6 +235,28 @@ jobs:
         with:
           name: winfsp-copy-probe-fixture
           path: ${{ runner.temp }}/winfsp-probe-fixture/
+
+      - name: Build the directory continuation scratch adapter
+        if: github.event_name == 'push'
+        shell: bash
+        working-directory: windows/ext4-win-driver
+        run: |
+          set -euo pipefail
+          evidence="$(cygpath -u "$RUNNER_TEMP")/winfsp-probe-build"
+          patch=../../probe-source/tests/c_smoke/winfsp_directory_continuation.patch
+          mkdir -p "$evidence/dir-continuation"
+          git apply --check "$patch"
+          git apply "$patch"
+          cp "$patch" "$evidence/dir-continuation/adapter.patch"
+          cp "$evidence/source.txt" "$evidence/dir-continuation/source.txt"
+          printf 'Directory continuation scratch patch %s\n' "$(sha256sum "$patch" | cut -d' ' -f1)" >> "$evidence/dir-continuation/source.txt"
+          cargo build --release --locked --bin ext4 \
+            --features mount,rust-fs-ext4/winfsp-copy-probe --target x86_64-pc-windows-gnullvm \
+            2>&1 | tee "$evidence/dir-continuation/build.log"
+          git diff --exit-code -- Cargo.lock
+          cp target/x86_64-pc-windows-gnullvm/release/ext4.exe "$evidence/dir-continuation/ext4.exe"
+          (cd "$evidence/dir-continuation" && sha256sum ext4.exe > exe.sha256)
+          git apply --reverse "$patch"
 
       - name: Verify, open and release the disposable probe image
         if: github.event_name == 'push'
@@ -650,11 +673,53 @@ jobs:
           python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/ext4.exe" `
             "$env:RUNNER_TEMP/winfsp-return-linux" "$unicode" --unicode-alias
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compare indexed listings before and after the scratch correction
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-return-evidence"
+          $build = "$env:RUNNER_TEMP/winfsp-return-build"
+          $image = "$env:RUNNER_TEMP/winfsp-return-linux"
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          $cutoff = Join-Path $evidence 'indexed-cutoff'
+          New-Item -ItemType Directory -Path $cutoff | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" "$image" "$cutoff" --unicode-alias-indexed --expect-cutoff
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:CASEFOLD_TEST_DIRECTORY_TRACE = '1'
           $indexed = Join-Path $evidence 'unicode-alias-indexed'
           New-Item -ItemType Directory -Path $indexed | Out-Null
-          python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/ext4.exe" `
-            "$env:RUNNER_TEMP/winfsp-return-linux" "$indexed" --unicode-alias-indexed
+          python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" "$image" "$indexed" --unicode-alias-indexed
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $small = Join-Path $evidence 'scratch-unicode-alias'
+          New-Item -ItemType Directory -Path $small | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" "$image" "$small" --unicode-alias
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Replay the exact image from the recorded listing failure
+        if: github.event.before == '105e973e38973f2f9b823dd0cc4d4d4d914adbaf'
+        timeout-minutes: 4
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scratch="$(cygpath -u "$RUNNER_TEMP")"
+          archive="$scratch/indexed-listing-replay.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18108616163/zip" > "$archive"
+          printf '%s  %s\n' 84915728114e80aead45ef31d12784d2ef9a585c11e24c34082e773b9b952050 "$archive" | sha256sum -c -
+          python -m zipfile -e "$archive" "$scratch/indexed-listing-replay"
+          program_files="$(python -c 'import os; print(os.environ["ProgramFiles(x86)"], end="")')"
+          export PATH="$(cygpath -u "$program_files/WinFsp/bin"):$PATH"
+          build="$scratch/winfsp-return-build"
+          replay="$scratch/indexed-listing-replay"
+          evidence="$scratch/winfsp-return-evidence"
+          mkdir -p "$evidence/replay-cutoff" "$evidence/replay-continuation"
+          python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" "$replay" "$evidence/replay-cutoff" \
+            --unicode-alias-indexed --expect-cutoff --image-source b0bc7356d4155f21226459e3378e4ffbc1a578a9
+          CASEFOLD_TEST_DIRECTORY_TRACE=1 python tests/c_smoke/winfsp_return_copy.py \
+            "$build/dir-continuation/ext4.exe" "$replay" "$evidence/replay-continuation" \
+            --unicode-alias-indexed --image-source b0bc7356d4155f21226459e3378e4ffbc1a578a9
       - uses: actions/upload-artifact@v4
         if: always() && steps.return-copy.outcome != 'skipped'
         with:

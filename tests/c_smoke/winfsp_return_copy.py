@@ -14,12 +14,14 @@ UNICODE_STORED = "Caf\u00e9"
 UNICODE_PAYLOAD = b"casefold composed Unicode payload\n"
 
 
-def checked_inputs(executable: Path, comparison: Path, source: str, linux_edit: bool = False):
+def checked_inputs(
+    executable: Path, comparison: Path, source: str, linux_edit: bool = False, image_source: str | None = None
+):
     build = executable.parent
     require(
-        (comparison / "source-commit.txt").read_text(encoding="utf-8").strip() == source
+        (comparison / "source-commit.txt").read_text(encoding="utf-8").strip() == (image_source or source)
         and f"Casefold ext4 {source}" in (build / "source.txt").read_text(encoding="utf-8").splitlines(),
-        "Windows build and Linux comparison have different source revisions",
+        "Windows build or Linux comparison source revision mismatch",
     )
     executable_digest = sha256(executable)
     require(
@@ -105,11 +107,34 @@ def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str]
     return expected
 
 
+def check_continuation(log: Path, parent: str, visible_names: int):
+    prefix = f"casefold-dir parent=/{parent} "
+    pages = [
+        dict(field.split("=", 1) for field in line.removeprefix(prefix).split())
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.startswith(prefix)
+    ]
+    require(pages and pages[0]["marker"] == "-", "Missing initial WinFsp directory response")
+    require(
+        len(pages) > 1 if parent == "fold_indexed" else len(pages) == 1,
+        "Unexpected WinFsp directory response count",
+    )
+    for page, following in zip(pages, pages[1:]):
+        require(
+            page["eof"] == "false" and page["deferred"] != "-" and following["marker"] == page["last"],
+            "WinFsp did not resume a full response after its last entry",
+        )
+    require(pages[-1]["eof"] == "true" and pages[-1]["deferred"] == "-", "Missing terminal directory marker")
+    require(sum(int(page["count"]) for page in pages) == visible_names + 2, "Wrong count including dot entries")
+    return pages
+
+
 def return_copy(
-    executable: Path, comparison: Path, output: Path, source: str, linux_edit: bool, unicode_case: str | None
+    executable: Path, comparison: Path, output: Path, source: str, linux_edit: bool, unicode_case: str | None,
+    expect_cutoff: bool = False, image_source: str | None = None,
 ) -> None:
     image, image_digest, executable_digest, expected, expected_payload = checked_inputs(
-        executable, comparison, source, linux_edit
+        executable, comparison, source, linux_edit, image_source
     )
     alias_name, stored_name = "copy-probe.bin", "Copy-Probe.bin"
     parent_name = "fold_small"
@@ -130,7 +155,15 @@ def return_copy(
         if "mtime_ns" in expected:
             require(observed.st_mtime_ns == expected["mtime_ns"], "Windows modification time differs")
         names = sorted(entry.name for entry in parent.iterdir())
-        require(names == expected["names"], f"Windows stored directory names differ: {names}")
+        if expect_cutoff:
+            require(
+                0 < len(names) < len(expected["names"]) and len(set(names)) == len(names)
+                and set(names).issubset(expected["names"]),
+                "Pinned adapter did not reproduce the partial indexed listing",
+            )
+        else:
+            require(names == expected["names"],
+                    f"Windows returned {len(names)} names, expected {len(expected['names'])}")
         with (parent / stored_name).open("rb") as stored:
             require(os.fstat(stored.fileno()).st_ino == observed.st_ino == expected["inode"],
                     "Windows alias or stored spelling resolved to a different inode")
@@ -162,6 +195,12 @@ def return_copy(
         report.update(stored_name=stored_name, alias_inode=observed.st_ino, unaccented_absent=True)
         if unicode_case == "unicode-alias-indexed":
             report["parent"] = parent_name
+    if expect_cutoff:
+        report["observed_cutoff"] = True
+    if image_source:
+        report["image_source"] = image_source
+    if os.environ.get("CASEFOLD_TEST_DIRECTORY_TRACE") and unicode_case:
+        report["directory_responses"] = check_continuation(output / "mount.log", parent_name, len(names))
     (output / "return.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print("Verified alias-first Windows readback and byte-identical read-only release")
 
@@ -175,6 +214,11 @@ if __name__ == "__main__":
     modes.add_argument("--linux-edit", action="store_true")
     modes.add_argument("--unicode-alias", dest="unicode_case", action="store_const", const="unicode-alias")
     modes.add_argument("--unicode-alias-indexed", dest="unicode_case", action="store_const", const="unicode-alias-indexed")
+    parser.add_argument("--expect-cutoff", action="store_true")
+    parser.add_argument("--image-source", help="Recorded source revision of a replayed fixture")
     args = parser.parse_args()
+    if args.expect_cutoff and args.unicode_case != "unicode-alias-indexed":
+        parser.error("--expect-cutoff requires --unicode-alias-indexed")
     return_copy(args.executable.resolve(strict=True), args.comparison.resolve(strict=True),
-                args.output.resolve(strict=True), os.environ["GITHUB_SHA"], args.linux_edit, args.unicode_case)
+                args.output.resolve(strict=True), os.environ["GITHUB_SHA"], args.linux_edit, args.unicode_case,
+                args.expect_cutoff, args.image_source)

@@ -12,16 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify WinFsp directory continuation in the scratch adapter.**
-Reuse the exact released [indexed fixture and failed trace](#windows-and-linux-read-the-indexed-unicode-alias).
-Use a scratch build of the pinned adapter to verify when `read_directory`
-splits a response and appends its end-of-directory marker. Check that a
-full response can resume after its last returned entry and that the
-marker appears only at true end of iteration. Rerun the 1,002-name
-comparison and the small-directory control with unchanged image digests
-and verified drive removal. Keep public casefold writes blocked. Review
-the scratch result before changing the production adapter or moving to
-the ordinary sibling policy control.
+**Next `do next` · verify case-sensitive names in the ordinary sibling directory.**
+Confirm the [scratch WinFsp continuation result](#winfsp-directory-continuation-in-the-scratch-adapter).
+Resolve the first demonstrated failure if the paired check fails.
+On a fresh read-only mount of the same Stage 0 fixture, open
+`/ordinary/ReadMe` and `/ordinary/README` before enumeration. Verify
+that Linux and the scratch Windows adapter return the two different
+payloads and inodes, and list both stored names. Confirm the image digest
+survives both releases and keep public casefold writes blocked. Review
+the scratch results before changing the production adapter.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -44,11 +43,11 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
 | 1 | Recognize filesystem and directory policy | The private checked mount validates the clean strict profile and releases it byte-identically in the Linux VM. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
-| 3 | Find the actual stored entry | Both platforms resolved the decomposed Unicode alias in small and indexed directories. WinFsp listed only the first 388 of 1,002 indexed names. Verify directory continuation and identity across open handles and name changes. |
+| 3 | Find the actual stored entry | Both platforms resolved the decomposed Unicode alias in small and indexed directories. The pinned adapter listed the first 388 of 1,002 indexed names. The scratch continuation check is pending at push. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW`, duplicate refusal, Linux edit readback and linear Unicode lookup passed. Indexed alias readback reached enumeration, where Windows cut the listing short. Directory continuation, ordinary sibling lookup, other copy applications and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW`, duplicate refusal, Linux edit readback and linear Unicode lookup passed. The scratch adapter now has a paired test for indexed listing continuation. Ordinary sibling lookup, production integration, other copy applications and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -176,6 +175,22 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### WinFsp directory continuation in the scratch adapter
+
+The [scratch patch](../tests/c_smoke/winfsp_directory_continuation.patch)
+keeps a full response open for continuation. It appends an end marker
+only after the C API iterator reaches the end. Both builds use the
+same pinned adapter, library and build inputs. The baseline first
+reproduces the truncated listing on the same released image. The
+scratch build must return all 1,002 names, verify the Unicode alias
+and stored spelling, refuse unaccented `CAFE` and release without an
+image change. Its trace must show continuations after the last emitted
+name and one terminal end marker. The small-directory control must
+complete in one response. The first checkpoint push also replays the
+digest-verified image from the recorded failure through both builds.
+Exact-source CI is pending at push. Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-directory-continuation/`.
 
 ### Windows and Linux read the indexed Unicode alias
 

@@ -1,0 +1,52 @@
+--- a/src/mount.rs
++++ b/src/mount.rs
+@@ -823,6 +823,10 @@
+
+-            loop {
++            let trace = std::env::var_os("CASEFOLD_TEST_DIRECTORY_TRACE").is_some()
++                && matches!(parent_path.as_str(), "/fold_small" | "/fold_indexed");
++            let mut last = String::new();
++            let mut count = 0;
++            let deferred = loop {
+                 let e = unsafe { fs_ext4_dir_next(iter) };
+                 if e.is_null() {
+-                    break;
++                    break None;
+                 }
+@@ -867,3 +871,8 @@
+                     if !dir_info.append_to_buffer(buffer, &mut cursor) {
+-                        break;
++                        break Some(name.to_owned());
++                    }
++                    if trace {
++                        count += 1;
++                        last.clear();
++                        last.push_str(name);
+                     }
+@@ -895,7 +904,22 @@
+                 if !dir_info.append_to_buffer(buffer, &mut cursor) {
+-                    break;
+-                }
+-            }
++                    break Some(name.to_owned());
++                }
++                if trace {
++                    count += 1;
++                    last.clear();
++                    last.push_str(name);
++                }
++            };
+             unsafe { fs_ext4_dir_close(iter) };
+-            DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
++            // A full response must leave WinFsp free to resume after its last name.
++            let end_marker = deferred.is_none()
++                && DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
++            if trace {
++                let marker = resume_after.as_deref().unwrap_or("-");
++                let next = deferred.as_deref().unwrap_or("-");
++                eprintln!(
++                    "casefold-dir parent={parent_path} marker={marker} last={last} deferred={next} count={count} eof={end_marker} bytes={cursor} capacity={}",
++                    buffer.len()
++                );
++            }
+             Ok(cursor)
