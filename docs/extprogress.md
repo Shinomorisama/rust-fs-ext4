@@ -12,15 +12,16 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify case-sensitive names in an ordinary sibling directory.**
-Confirm the exact-source [indexed Unicode alias result](#windows-and-linux-read-the-indexed-unicode-alias).
-If that check fails, resolve its first demonstrated failure before continuing.
-On a fresh read-only mount of the same [Stage 0 fixture](CASEFOLD-STAGE0.md),
-open both `/ordinary/ReadMe` and `/ordinary/README` before enumeration.
-Verify that Linux and Windows return the two different payloads and inode
-identities, and that the directory lists both stored names. Confirm the
-image digest survives both releases. Keep public casefold writes blocked
-and stop after this per-directory policy control.
+**Next `do next` · verify WinFsp directory continuation in the scratch adapter.**
+Reuse the exact released [indexed fixture and failed trace](#windows-and-linux-read-the-indexed-unicode-alias).
+Use a scratch build of the pinned adapter to verify when `read_directory`
+splits a response and appends its end-of-directory marker. Check that a
+full response can resume after its last returned entry and that the
+marker appears only at true end of iteration. Rerun the 1,002-name
+comparison and the small-directory control with unchanged image digests
+and verified drive removal. Keep public casefold writes blocked. Review
+the scratch result before changing the production adapter or moving to
+the ordinary sibling policy control.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -43,11 +44,11 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
 | 1 | Recognize filesystem and directory policy | The private checked mount validates the clean strict profile and releases it byte-identically in the Linux VM. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
-| 3 | Find the actual stored entry | Supported linear and indexed lookups work in Linux. Both platforms resolved the decomposed Unicode alias in a small directory. The populated index comparison is pending at push. Verify identity across open handles and name changes. |
+| 3 | Find the actual stored entry | Both platforms resolved the decomposed Unicode alias in small and indexed directories. WinFsp listed only the first 388 of 1,002 indexed names. Verify directory continuation and identity across open handles and name changes. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW` and duplicate refusal passed with independent Linux verification, and fresh Windows readback saw the Linux edit. Read-only linear Unicode lookup passed. The indexed comparison is pending at push. Ordinary sibling lookup, other copy applications and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW`, duplicate refusal, Linux edit readback and linear Unicode lookup passed. Indexed alias readback reached enumeration, where Windows cut the listing short. Directory continuation, ordinary sibling lookup, other copy applications and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -188,8 +189,26 @@ non-repairing checker verdict and unchanged released image.
 The Windows VM mounts that image read-only in a separate process and
 checks the alias first, the exact payload and inode for both spellings,
 the full directory listing and the absence of unaccented `CAFE`. The
-drive must be removed and the image digest must be unchanged. Exact-source
-CI is pending at push. Local evidence is under
+drive must be removed and the image digest must be unchanged.
+
+Source `b0bc735` passed the [strict Linux comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52433105560).
+The [WinFsp run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52433105580)
+passed the fixture, native Windows copy and Linux checks. The released
+image in comparison artifact **18108616163** passed all five checker
+passes. Linux found 1,002 stored names, and the alias and stored spelling
+both resolved to inode 20. The read-only C ABI iterated and statted all
+1,002 entries on the same image and left its digest unchanged.
+
+The Windows alias opened first and returned all 34 expected bytes.
+The indexed listing returned 388 names, exactly the first 388 entries
+in C ABI order, omitting the other 614 including `Café`. The assertion
+stopped the indexed Windows check before the stored-name reopen and
+final image digest receipt. All three earlier Windows readbacks passed
+and are retained in return artifact **18108616233**. The pinned
+`read_directory` calls `finalize_buffer` after breaking on a full
+buffer, which can append the end marker when the next entry cannot fit.
+Confirm that path in a scratch run before promoting a fix. Local evidence
+includes the archived trace, exact listing difference and C ABI order in
 `casefold-evidence/checked-recovery-admission/winfsp-indexed-unicode-alias/`.
 
 ### Windows and Linux read the same Unicode alias
