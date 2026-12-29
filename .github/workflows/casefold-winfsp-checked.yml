@@ -714,6 +714,21 @@ jobs:
           python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/dir-continuation/ext4.exe" `
             "$env:RUNNER_TEMP/winfsp-return-linux" "$evidence" --ordinary-siblings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Refuse public writable mounts of the populated casefold image
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          $build = "$env:RUNNER_TEMP/winfsp-return-build"
+          $image = "$env:RUNNER_TEMP/winfsp-return-linux"
+          $evidence = "$env:RUNNER_TEMP/winfsp-return-evidence/public-mount"
+          foreach ($variant in @('pinned', 'scratch')) {
+            $output = Join-Path $evidence $variant
+            New-Item -ItemType Directory -Path $output | Out-Null
+            $exe = if ($variant -eq 'pinned') { "$build/ext4.exe" } else { "$build/dir-continuation/ext4.exe" }
+            python tests/c_smoke/winfsp_return_copy.py $exe $image $output --verify-public-mount
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stage the image from the recorded listing failure
         if: github.event.before == 'b1a4cb6c0ade84513b43a6b16e54d94609fc56ba'
         timeout-minutes: 4

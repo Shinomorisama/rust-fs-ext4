@@ -4,15 +4,19 @@ import argparse
 import ctypes
 import json
 import os
+import shutil
+import subprocess
 from hashlib import sha256 as hash_bytes
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from winfsp_checked import COPY_PAYLOAD, DRIVE, TRACE_MTIME_NS, mounted, require, sha256
+from winfsp_checked import COPY_PAYLOAD, DRIVE, DRIVE_MASK, TRACE_MTIME_NS, mounted, require, sha256
 
 UNICODE_ALIAS = "CAFE\u0301"
 UNICODE_STORED = "Caf\u00e9"
 UNICODE_PAYLOAD = b"casefold composed Unicode payload\n"
 ORDINARY_PAYLOADS = {"ReadMe": b"ordinary mixed case\n", "README": b"ordinary uppercase\n"}
+CASEFOLD_REFUSAL = "unsupported INCOMPAT features: 0x00020000"
 
 
 def checked_inputs(
@@ -177,6 +181,79 @@ def return_ordinary(executable: Path, comparison: Path, output: Path, source: st
     print("Verified Windows ordinary filenames, distinct inodes and byte-identical read-only release")
 
 
+def check_refusal(returncode: int, transcript: str, drives: int, before: str, after: str) -> None:
+    require(returncode != 0, "Public writable casefold mount returned success")
+    require("ext4 mounted at" not in transcript, "Public writable casefold mount reported ready")
+    require(any(line.rstrip().endswith(CASEFOLD_REFUSAL) for line in transcript.splitlines()),
+            "Public writable mount did not report the unsupported casefold feature")
+    require(drives != 0 and drives & DRIVE_MASK == 0, "Could not confirm drive absence after write refusal")
+    require(after == before, "Public writable mount attempt changed the image")
+
+
+def verify_public_mount(executable: Path, comparison: Path, output: Path, source: str) -> None:
+    image, image_digest, executable_digest, native, _ = checked_inputs(executable, comparison, source)
+    expected = checked_unicode_inputs(comparison, image_digest, native["names"], "unicode-alias-indexed")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    with TemporaryDirectory(dir=output) as work:
+        disposable = Path(work) / image.name
+        shutil.copyfile(image, disposable)
+        require(sha256(disposable) == image_digest, "Disposable image does not match Linux input")
+        before_drives = kernel.GetLogicalDrives()
+        require(before_drives != 0 and before_drives & DRIVE_MASK == 0, f"Could not confirm {DRIVE} is free")
+        command = [str(executable), "mount", str(disposable), "--drive", DRIVE]
+        refusal_log = output / "rw-refusal.log"
+        with refusal_log.open("wb") as log:
+            result = subprocess.run(
+                [*command, "--rw"], stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, timeout=15,
+            )
+        transcript = refusal_log.read_text(encoding="utf-8", errors="replace")
+        after_drives = kernel.GetLogicalDrives()
+        refused_digest = sha256(disposable)
+        check_refusal(result.returncode, transcript, after_drives, image_digest, refused_digest)
+        print(transcript, end="", flush=True)
+        (output / "refusal.json").write_text(json.dumps({
+            "source": source,
+            "executable_sha256": executable_digest,
+            "image_sha256": image_digest,
+            "refused_sha256": refused_digest,
+            "exit_code": result.returncode,
+            "error": CASEFOLD_REFUSAL,
+            "drive": DRIVE,
+            "drive_present_before": False,
+            "drive_present_after": False,
+            "reported_mounted": False,
+        }, indent=2) + "\n", encoding="utf-8")
+
+        with mounted(kernel, [*command, "--ro"], "RO", output / "mount.log") as root:
+            with (root / "fold_indexed" / UNICODE_ALIAS).open("rb") as alias:
+                payload = alias.read()
+                entry = os.fstat(alias.fileno())
+            require(payload == UNICODE_PAYLOAD, "Windows alias bytes differ after writable refusal")
+            require((entry.st_ino, entry.st_size) == (expected["inode"], expected["size"]),
+                    "Windows alias identity differs after writable refusal")
+        released_digest = sha256(disposable)
+        require(released_digest == refused_digest == sha256(image),
+                "Windows mount or release changed the Linux-verified bytes")
+        released_drives = kernel.GetLogicalDrives()
+        require(released_drives != 0 and released_drives & DRIVE_MASK == 0,
+                "Could not confirm drive removal after read-only release")
+        (output / "alias.bin").write_bytes(payload)
+        (output / "return.json").write_text(json.dumps({
+            "source": source,
+            "executable_sha256": executable_digest,
+            "image_sha256": image_digest,
+            "released_sha256": released_digest,
+            "drive_removed": True,
+            "parent": "fold_indexed",
+            "alias_opened_first": UNICODE_ALIAS,
+            "inode": entry.st_ino,
+            "size": entry.st_size,
+            "payload_sha256": hash_bytes(payload).hexdigest(),
+        }, indent=2) + "\n", encoding="utf-8")
+    print("Verified public writable refusal, indexed alias readback and byte-identical release")
+
+
 def check_continuation(log: Path, parent: str, visible_names: list[str]):
     prefix = f"casefold-dir parent=/{parent} "
     pages = [
@@ -297,6 +374,7 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--linux-edit", action="store_true")
     modes.add_argument("--ordinary-siblings", action="store_true")
+    modes.add_argument("--verify-public-mount", action="store_true")
     modes.add_argument("--unicode-alias", dest="unicode_case", action="store_const", const="unicode-alias")
     modes.add_argument("--unicode-alias-indexed", dest="unicode_case", action="store_const", const="unicode-alias-indexed")
     parser.add_argument("--expect-cutoff", action="store_true")
@@ -310,6 +388,8 @@ if __name__ == "__main__":
     source = os.environ["GITHUB_SHA"]
     if args.ordinary_siblings:
         return_ordinary(executable, comparison, output, source)
+    elif args.verify_public_mount:
+        verify_public_mount(executable, comparison, output, source)
     else:
         return_copy(executable, comparison, output, source, args.linux_edit, args.unicode_case,
                     args.expect_cutoff, args.image_source)
