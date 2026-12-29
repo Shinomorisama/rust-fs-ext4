@@ -83,7 +83,14 @@ elif phase == "grow":
 elif phase == "set-mtime":
     with open(alias, "rb") as stream:
         set_mtime(stream.fileno())
-elif phase == "unicode-alias":
+elif phase in ("unicode-alias", "unicode-alias-indexed"):
+    indexed = phase == "unicode-alias-indexed"
+    expected_names = names
+    if indexed:
+        parent = os.fsencode(os.environ["MNT"]) + b"/fold_indexed"
+        expected_names = sorted([b"Caf\xc3\xa9", b"ReadMe"] + [
+            f"File_{number:04d}_casefold_payload.txt".encode() for number in range(1000)
+        ])
     unicode_alias = b"CAFE\xcc\x81"
     unicode_stored = b"Caf\xc3\xa9"
     with open(parent + b"/" + unicode_alias, "rb") as stream:
@@ -96,9 +103,9 @@ elif phase == "unicode-alias":
     assert through_alias.st_ino == exact.st_ino
     assert through_alias.st_size == exact.st_size == len(actual)
     listed = sorted(os.listdir(parent))
-    assert listed == names
+    assert listed == expected_names
     assert outcome(lambda: os.stat(parent + b"/CAFE")) == errno.ENOENT
-    print(json.dumps({
+    report = {
         "alias_opened_first": unicode_alias.decode(),
         "stored_name": unicode_stored.decode(),
         "names": [name.decode() for name in listed],
@@ -107,7 +114,13 @@ elif phase == "unicode-alias":
         "size": exact.st_size,
         "payload_sha256": hashlib.sha256(actual).hexdigest(),
         "unaccented_absent": True,
-    }, sort_keys=True))
+    }
+    if indexed:
+        attributes = flags(parent)
+        directory = os.stat(parent)
+        assert "F" in attributes and "I" in attributes and directory.st_size > 4096
+        report.update(parent="fold_indexed", directory_indexed=True)
+    print(json.dumps(report, sort_keys=True))
 elif phase == "edit-native-copy":
     with open(alias, "r+b", opener=lambda path, flags: os.open(path, flags | os.O_NOATIME)) as stream:
         fd = stream.fileno()

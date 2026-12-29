@@ -71,17 +71,25 @@ def checked_inputs(executable: Path, comparison: Path, source: str, linux_edit: 
     return image, image_digest, executable_digest, expected, payload
 
 
-def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str]):
-    report = comparison / "unicode-alias.json"
+def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str], case: str = "unicode-alias"):
+    report = comparison / f"{case}.json"
     manifest = dict(
         line.split()[::-1]
-        for line in (comparison / "unicode-alias.sha256").read_text(encoding="utf-8").splitlines()
+        for line in (comparison / f"{case}.sha256").read_text(encoding="utf-8").splitlines()
     )
     require(
         manifest == {"native-copy.img": image_digest, report.name: sha256(report)},
         "Unicode report or Linux-verified image digest mismatch",
     )
     expected = json.loads(report.read_text(encoding="utf-8"))
+    if case == "unicode-alias-indexed":
+        names = sorted([UNICODE_STORED, "ReadMe"] + [
+            f"File_{number:04d}_casefold_payload.txt" for number in range(1000)
+        ])
+        require(
+            expected["parent"] == "fold_indexed" and expected["directory_indexed"] is True,
+            "Linux did not verify the populated index",
+        )
     require(
         expected["alias_opened_first"] == UNICODE_ALIAS
         and expected["stored_name"] == UNICODE_STORED
@@ -98,20 +106,23 @@ def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str]
 
 
 def return_copy(
-    executable: Path, comparison: Path, output: Path, source: str, linux_edit: bool, unicode_alias: bool = False
+    executable: Path, comparison: Path, output: Path, source: str, linux_edit: bool, unicode_case: str | None
 ) -> None:
     image, image_digest, executable_digest, expected, expected_payload = checked_inputs(
         executable, comparison, source, linux_edit
     )
     alias_name, stored_name = "copy-probe.bin", "Copy-Probe.bin"
-    if unicode_alias:
-        expected = checked_unicode_inputs(comparison, image_digest, expected["names"])
+    parent_name = "fold_small"
+    if unicode_case:
+        expected = checked_unicode_inputs(comparison, image_digest, expected["names"], unicode_case)
         expected_payload = UNICODE_PAYLOAD
         alias_name, stored_name = UNICODE_ALIAS, UNICODE_STORED
+        if unicode_case == "unicode-alias-indexed":
+            parent_name = expected["parent"]
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     command = [str(executable), "mount", str(image), "--drive", DRIVE, "--ro"]
     with mounted(kernel, command, "RO", output / "mount.log") as root:
-        parent = root / "fold_small"
+        parent = root / parent_name
         with (parent / alias_name).open("rb") as alias:
             payload = alias.read()
             observed = os.fstat(alias.fileno())
@@ -124,7 +135,7 @@ def return_copy(
             require(os.fstat(stored.fileno()).st_ino == observed.st_ino == expected["inode"],
                     "Windows alias or stored spelling resolved to a different inode")
             require(stored.read() == payload, "Windows stored spelling returned different bytes")
-        if unicode_alias:
+        if unicode_case:
             try:
                 (parent / "CAFE").stat()
             except FileNotFoundError:
@@ -147,8 +158,10 @@ def return_copy(
         "mtime_ns": observed.st_mtime_ns,
         "payload_sha256": hash_bytes(payload).hexdigest(),
     }
-    if unicode_alias:
+    if unicode_case:
         report.update(stored_name=stored_name, alias_inode=observed.st_ino, unaccented_absent=True)
+        if unicode_case == "unicode-alias-indexed":
+            report["parent"] = parent_name
     (output / "return.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print("Verified alias-first Windows readback and byte-identical read-only release")
 
@@ -160,7 +173,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--linux-edit", action="store_true")
-    modes.add_argument("--unicode-alias", action="store_true")
+    modes.add_argument("--unicode-alias", dest="unicode_case", action="store_const", const="unicode-alias")
+    modes.add_argument("--unicode-alias-indexed", dest="unicode_case", action="store_const", const="unicode-alias-indexed")
     args = parser.parse_args()
     return_copy(args.executable.resolve(strict=True), args.comparison.resolve(strict=True),
-                args.output.resolve(strict=True), os.environ["GITHUB_SHA"], args.linux_edit, args.unicode_alias)
+                args.output.resolve(strict=True), os.environ["GITHUB_SHA"], args.linux_edit, args.unicode_case)

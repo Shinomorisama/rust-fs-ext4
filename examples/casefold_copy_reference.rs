@@ -674,11 +674,9 @@ fn compare_copy_release(dir: &Path, step: CopyRelease) {
         fs::read(dir.join("linux-copy-timestamp.json")).unwrap()
     );
     if matches!(step, CopyRelease::NativeProbeCopy) {
-        save(
-            dir,
-            "unicode-alias",
-            guest_kernel_read(image, &content_guest("unicode-alias")),
-        );
+        for case in ["unicode-alias", "unicode-alias-indexed"] {
+            save(dir, case, guest_kernel_read(image, &content_guest(case)));
+        }
     }
     let (blocks, inodes, group_blocks, group_inodes) = check_reference_image(image, dir, phase);
     assert_eq!(
@@ -704,16 +702,18 @@ fn compare_copy_release(dir: &Path, step: CopyRelease) {
     }
     fs::write(dir.join(format!("{label}.sha256")), hashes).unwrap();
     if matches!(step, CopyRelease::NativeProbeCopy) {
-        let report = fs::read(dir.join("unicode-alias.json")).unwrap();
-        fs::write(
-            dir.join("unicode-alias.sha256"),
-            format!(
-                "{}  native-copy.img\n{}  unicode-alias.json\n",
-                sha256_hex(&released),
-                sha256_hex(&report)
-            ),
-        )
-        .unwrap();
+        let image_digest = sha256_hex(&released);
+        for case in ["unicode-alias", "unicode-alias-indexed"] {
+            let report = fs::read(dir.join(format!("{case}.json"))).unwrap();
+            fs::write(
+                dir.join(format!("{case}.sha256")),
+                format!(
+                    "{image_digest}  native-copy.img\n{}  {case}.json\n",
+                    sha256_hex(&report)
+                ),
+            )
+            .unwrap();
+        }
     }
     println!("{result}");
 }
