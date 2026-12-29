@@ -513,6 +513,7 @@ jobs:
           (cd "$fixture" && sha256sum -c native-copy.sha256)
           (cd "$fixture" && sha256sum -c unicode-alias.sha256)
           (cd "$fixture" && sha256sum -c unicode-alias-indexed.sha256)
+          (cd "$fixture" && sha256sum -c ordinary-siblings.sha256)
           (cd "$fixture" && sha256sum -c linux-edited-copy.sha256)
           cmp "$windows/native-copy.img" "$fixture/native-copy.img"
           cmp "$windows/host-flush-failed.img" "$fixture/driver-probe-flush-failed.img"
@@ -614,6 +615,8 @@ jobs:
             tmp/strict-casefold-copy/unicode-alias.sha256
             tmp/strict-casefold-copy/unicode-alias-indexed.json
             tmp/strict-casefold-copy/unicode-alias-indexed.sha256
+            tmp/strict-casefold-copy/ordinary-siblings.json
+            tmp/strict-casefold-copy/ordinary-siblings.sha256
             tmp/strict-casefold-copy/linux-edited-copy.json
             tmp/strict-casefold-copy/linux-edited-copy.img
             tmp/strict-casefold-copy/linux-edited-copy.e2fsck.txt
@@ -700,8 +703,19 @@ jobs:
           New-Item -ItemType Directory -Path $small | Out-Null
           python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" "$image" "$small" --unicode-alias
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Replay the exact image from the recorded listing failure
-        if: github.event.before == '0bf572300fc69dc7d69d21b7163442074082e0ff'
+      - name: Verify the ordinary sibling names on a fresh Windows mount
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-return-evidence/ordinary-siblings"
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/dir-continuation/ext4.exe" `
+            "$env:RUNNER_TEMP/winfsp-return-linux" "$evidence" --ordinary-siblings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage the image from the recorded listing failure
+        if: github.event.before == 'b1a4cb6c0ade84513b43a6b16e54d94609fc56ba'
         timeout-minutes: 4
         shell: bash
         env:
@@ -713,17 +727,24 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18108616163/zip" > "$archive"
           printf '%s *%s\n' 84915728114e80aead45ef31d12784d2ef9a585c11e24c34082e773b9b952050 "$archive" | sha256sum -c -
           python -m zipfile -e "$archive" "$scratch/indexed-listing-replay"
-          program_files="$(python -c 'import os; print(os.environ["ProgramFiles(x86)"], end="")')"
-          export PATH="$(cygpath -u "$program_files/WinFsp/bin"):$PATH"
-          build="$scratch/winfsp-return-build"
-          replay="$scratch/indexed-listing-replay"
-          evidence="$scratch/winfsp-return-evidence"
-          mkdir -p "$evidence/replay-cutoff" "$evidence/replay-continuation"
-          python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" "$replay" "$evidence/replay-cutoff" \
+      - name: Replay the exact image from the recorded listing failure
+        if: github.event.before == 'b1a4cb6c0ade84513b43a6b16e54d94609fc56ba'
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          $build = "$env:RUNNER_TEMP/winfsp-return-build"
+          $replay = "$env:RUNNER_TEMP/indexed-listing-replay"
+          $evidence = "$env:RUNNER_TEMP/winfsp-return-evidence"
+          New-Item -ItemType Directory -Path "$evidence/replay-cutoff", "$evidence/replay-continuation" | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" "$replay" "$evidence/replay-cutoff" `
             --unicode-alias-indexed --expect-cutoff --image-source b0bc7356d4155f21226459e3378e4ffbc1a578a9
-          CASEFOLD_TEST_DIRECTORY_TRACE=1 python tests/c_smoke/winfsp_return_copy.py \
-            "$build/dir-continuation/ext4.exe" "$replay" "$evidence/replay-continuation" \
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CASEFOLD_TEST_DIRECTORY_TRACE = '1'
+          python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" "$replay" "$evidence/replay-continuation" `
             --unicode-alias-indexed --image-source b0bc7356d4155f21226459e3378e4ffbc1a578a9
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: always() && steps.return-copy.outcome != 'skipped'
         with:

@@ -622,6 +622,11 @@ enum CopyRelease {
 fn compare_copy_release(dir: &Path, step: CopyRelease) {
     use std::fmt::Write as _;
 
+    let name_cases = [
+        "unicode-alias",
+        "unicode-alias-indexed",
+        "ordinary-siblings",
+    ];
     let (phase, label, result) = match step {
         CopyRelease::Flush => (
             "driver-copy-flushed",
@@ -674,7 +679,7 @@ fn compare_copy_release(dir: &Path, step: CopyRelease) {
         fs::read(dir.join("linux-copy-timestamp.json")).unwrap()
     );
     if matches!(step, CopyRelease::NativeProbeCopy) {
-        for case in ["unicode-alias", "unicode-alias-indexed"] {
+        for case in name_cases {
             save(dir, case, guest_kernel_read(image, &content_guest(case)));
         }
     }
@@ -703,7 +708,7 @@ fn compare_copy_release(dir: &Path, step: CopyRelease) {
     fs::write(dir.join(format!("{label}.sha256")), hashes).unwrap();
     if matches!(step, CopyRelease::NativeProbeCopy) {
         let image_digest = sha256_hex(&released);
-        for case in ["unicode-alias", "unicode-alias-indexed"] {
+        for case in name_cases {
             let report = fs::read(dir.join(format!("{case}.json"))).unwrap();
             fs::write(
                 dir.join(format!("{case}.sha256")),

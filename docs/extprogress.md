@@ -12,15 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify case-sensitive names in the ordinary sibling directory.**
-Confirm the [scratch WinFsp continuation result](#winfsp-directory-continuation-in-the-scratch-adapter).
+**Next `do next` · verify the public Windows write refusal on the populated fixture.**
+Confirm the [ordinary sibling and archived replay results](#windows-keeps-ordinary-sibling-names-distinct).
 Resolve the first demonstrated failure if the paired check fails.
-On a fresh read-only mount of the same Stage 0 fixture, open
-`/ordinary/ReadMe` and `/ordinary/README` before enumeration. Verify
-that Linux and the scratch Windows adapter return the two different
-payloads and inodes, and list both stored names. Confirm the image digest
-survives both releases and keep public casefold writes blocked. Review
-the scratch results before changing the production adapter.
+Ask the ordinary Windows mount command to open a disposable copy of
+the verified image for writing. Require the casefold feature refusal,
+no published drive and an unchanged digest. Then mount that image
+read-only, open one indexed alias and verify clean release. Keep the
+private copy probe scoped to its fixture. Review the scratch results
+before changing the production adapter.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -43,11 +43,11 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
 | 1 | Recognize filesystem and directory policy | The private checked mount validates the clean strict profile and releases it byte-identically in the Linux VM. Public casefold writes stay blocked volume-wide. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
-| 3 | Find the actual stored entry | Both platforms resolved the decomposed Unicode alias in small and indexed directories. The pinned adapter listed the first 388 of 1,002 indexed names. The scratch continuation check is pending at push. |
+| 3 | Find the actual stored entry | Both platforms resolved the decomposed Unicode alias in small and indexed directories. Scratch Windows continuation returned all 1,002 names in 27 responses. The ordinary sibling comparison is pending at push. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** The private mounted copy passed its clean and failed-flush cases. Native `CopyFileW`, duplicate refusal, Linux edit readback and linear Unicode lookup passed. The scratch adapter now has a paired test for indexed listing continuation. Ordinary sibling lookup, production integration, other copy applications and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback and scratch indexed continuation passed. The ordinary sibling and archived-image replay checks are pending at push. Public Windows write refusal on the populated image, production integration, other copy applications and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -176,6 +176,22 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows keeps ordinary sibling names distinct
+
+The Linux VM opens `/ordinary/ReadMe` and `/ordinary/README` on a fresh
+read-only mount of the released image before enumerating the directory.
+It requires the two fixture payloads, different inodes, both stored
+spellings, a directory without casefold and absence of lowercase
+`readme`. The image must pass the non-repairing checker. The scratch
+Windows mount checks the same two payloads and Linux inode identities,
+both spellings, lowercase absence, drive removal and unchanged image
+digest.
+
+The archived listing-failure replay still verifies the ZIP and image
+digests. Its two Windows mounts now run in PowerShell, like the successful
+fresh-image checks. Exact-source CI is pending at push. Local evidence is
+under `casefold-evidence/checked-recovery-admission/winfsp-ordinary-siblings/`.
+
 ### WinFsp directory continuation in the scratch adapter
 
 The [scratch patch](../tests/c_smoke/winfsp_directory_continuation.patch)
@@ -197,9 +213,19 @@ reached successful listing and release, then failed trace validation.
 WinFsp had consumed only part of some responses, so it resumed after
 the consumed marker and requested the remaining entries. The updated
 trace checks those entries and the final Windows listing. This run
-also replays the digest-verified image
-from the recorded listing failure through both builds.
-Exact-source CI is pending at push. Local evidence is under
+also replays the digest-verified image from the recorded listing failure
+through both builds.
+
+Source `b1a4cb6` passed [full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52441776868).
+The [focused run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52441776816)
+passed the paired tests on the generated image. Windows return artifact
+**18112830962** records 388 names on the pinned adapter, 1,002 names in
+27 responses on the scratch adapter, and three small-directory names
+in one response. All three report drive removal and the same image
+digest before and after release. The archived replay mounted and read
+the original image, then the pinned process timed out after 20 seconds
+waiting for unmount from Git Bash. The scratch replay did not run.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-directory-continuation/`.
 
 ### Windows and Linux read the indexed Unicode alias

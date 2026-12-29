@@ -12,6 +12,7 @@ from winfsp_checked import COPY_PAYLOAD, DRIVE, TRACE_MTIME_NS, mounted, require
 UNICODE_ALIAS = "CAFE\u0301"
 UNICODE_STORED = "Caf\u00e9"
 UNICODE_PAYLOAD = b"casefold composed Unicode payload\n"
+ORDINARY_PAYLOADS = {"ReadMe": b"ordinary mixed case\n", "README": b"ordinary uppercase\n"}
 
 
 def checked_inputs(
@@ -73,7 +74,7 @@ def checked_inputs(
     return image, image_digest, executable_digest, expected, payload
 
 
-def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str], case: str = "unicode-alias"):
+def checked_name_report(comparison: Path, image_digest: str, case: str):
     report = comparison / f"{case}.json"
     manifest = dict(
         line.split()[::-1]
@@ -81,9 +82,13 @@ def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str]
     )
     require(
         manifest == {"native-copy.img": image_digest, report.name: sha256(report)},
-        "Unicode report or Linux-verified image digest mismatch",
+        f"{case} report or Linux-verified image digest mismatch",
     )
-    expected = json.loads(report.read_text(encoding="utf-8"))
+    return json.loads(report.read_text(encoding="utf-8"))
+
+
+def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str], case: str = "unicode-alias"):
+    expected = checked_name_report(comparison, image_digest, case)
     if case == "unicode-alias-indexed":
         names = sorted([UNICODE_STORED, "ReadMe"] + [
             f"File_{number:04d}_casefold_payload.txt" for number in range(1000)
@@ -105,6 +110,71 @@ def checked_unicode_inputs(comparison: Path, image_digest: str, names: list[str]
         "Linux Unicode alias report does not match the reference entry",
     )
     return expected
+
+
+def checked_ordinary_inputs(comparison: Path, image_digest: str):
+    expected = checked_name_report(comparison, image_digest, "ordinary-siblings")
+    require(
+        expected["parent"] == "ordinary"
+        and expected["opened_before_listing"] == list(ORDINARY_PAYLOADS)
+        and expected["names"] == sorted(ORDINARY_PAYLOADS)
+        and expected["lowercase_absent"] is True
+        and expected["files"]["ReadMe"]["inode"] != expected["files"]["README"]["inode"],
+        "Linux did not verify distinct ordinary names and inodes",
+    )
+    for name, payload in ORDINARY_PAYLOADS.items():
+        record = expected["files"][name]
+        require(
+            record["inode"] > 0
+            and record["size"] == len(payload)
+            and record["payload_sha256"] == hash_bytes(payload).hexdigest(),
+            f"Linux ordinary payload or inode differs for {name}",
+        )
+    return expected
+
+
+def return_ordinary(executable: Path, comparison: Path, output: Path, source: str) -> None:
+    image, image_digest, executable_digest, _, _ = checked_inputs(executable, comparison, source)
+    expected = checked_ordinary_inputs(comparison, image_digest)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    command = [str(executable), "mount", str(image), "--drive", DRIVE, "--ro"]
+    actual = {}
+    with mounted(kernel, command, "RO", output / "mount.log") as root:
+        parent = root / "ordinary"
+        for name, expected_payload in ORDINARY_PAYLOADS.items():
+            with (parent / name).open("rb") as stream:
+                payload = stream.read()
+                entry = os.fstat(stream.fileno())
+            require(payload == expected_payload, f"Windows ordinary payload differs for {name}")
+            record = {"inode": entry.st_ino, "size": entry.st_size, "payload_sha256": hash_bytes(payload).hexdigest()}
+            require(record == expected["files"][name], f"Windows ordinary file identity differs for {name}")
+            actual[name] = record
+            artifact = "mixed-case.bin" if name == "ReadMe" else "uppercase.bin"
+            (output / artifact).write_bytes(payload)
+        names = sorted(entry.name for entry in parent.iterdir())
+        require(names == expected["names"], "Windows ordinary directory names differ")
+        try:
+            (parent / "readme").stat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise RuntimeError("Windows resolved the absent lowercase spelling in the ordinary directory")
+    released_digest = sha256(image)
+    require(released_digest == image_digest, "Windows read-only release changed the Linux-verified image")
+    report = {
+        "source": source,
+        "executable_sha256": executable_digest,
+        "image_sha256": image_digest,
+        "released_sha256": released_digest,
+        "drive_removed": True,
+        "parent": "ordinary",
+        "opened_before_listing": list(actual),
+        "names": names,
+        "files": actual,
+        "lowercase_absent": True,
+    }
+    (output / "return.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print("Verified Windows ordinary filenames, distinct inodes and byte-identical read-only release")
 
 
 def check_continuation(log: Path, parent: str, visible_names: list[str]):
@@ -226,6 +296,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--linux-edit", action="store_true")
+    modes.add_argument("--ordinary-siblings", action="store_true")
     modes.add_argument("--unicode-alias", dest="unicode_case", action="store_const", const="unicode-alias")
     modes.add_argument("--unicode-alias-indexed", dest="unicode_case", action="store_const", const="unicode-alias-indexed")
     parser.add_argument("--expect-cutoff", action="store_true")
@@ -233,6 +304,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.expect_cutoff and args.unicode_case != "unicode-alias-indexed":
         parser.error("--expect-cutoff requires --unicode-alias-indexed")
-    return_copy(args.executable.resolve(strict=True), args.comparison.resolve(strict=True),
-                args.output.resolve(strict=True), os.environ["GITHUB_SHA"], args.linux_edit, args.unicode_case,
-                args.expect_cutoff, args.image_source)
+    executable = args.executable.resolve(strict=True)
+    comparison = args.comparison.resolve(strict=True)
+    output = args.output.resolve(strict=True)
+    source = os.environ["GITHUB_SHA"]
+    if args.ordinary_siblings:
+        return_ordinary(executable, comparison, output, source)
+    else:
+        return_copy(executable, comparison, output, source, args.linux_edit, args.unicode_case,
+                    args.expect_cutoff, args.image_source)

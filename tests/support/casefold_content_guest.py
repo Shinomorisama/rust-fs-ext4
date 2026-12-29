@@ -83,6 +83,35 @@ elif phase == "grow":
 elif phase == "set-mtime":
     with open(alias, "rb") as stream:
         set_mtime(stream.fileno())
+elif phase == "ordinary-siblings":
+    directory = os.fsencode(os.environ["MNT"]) + b"/ordinary"
+    files = {}
+    for name, expected in [
+        (b"ReadMe", b"ordinary mixed case\n"),
+        (b"README", b"ordinary uppercase\n"),
+    ]:
+        with open(directory + b"/" + name, "rb") as stream:
+            actual = stream.read()
+            entry = os.fstat(stream.fileno())
+        assert stat.S_ISREG(entry.st_mode) and entry.st_size == len(expected)
+        assert actual == expected
+        files[name.decode()] = {
+            "inode": entry.st_ino,
+            "size": entry.st_size,
+            "payload_sha256": hashlib.sha256(actual).hexdigest(),
+        }
+    assert files["ReadMe"]["inode"] != files["README"]["inode"]
+    listed = sorted(os.listdir(directory))
+    assert listed == [b"README", b"ReadMe"]
+    assert "F" not in flags(directory)
+    assert outcome(lambda: os.stat(directory + b"/readme")) == errno.ENOENT
+    print(json.dumps({
+        "parent": "ordinary",
+        "opened_before_listing": list(files),
+        "names": [name.decode() for name in listed],
+        "files": files,
+        "lowercase_absent": True,
+    }, sort_keys=True))
 elif phase in ("unicode-alias", "unicode-alias-indexed"):
     indexed = phase == "unicode-alias-indexed"
     expected_names = names
