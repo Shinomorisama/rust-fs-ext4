@@ -182,8 +182,19 @@ fn non_strict_reference(dir: &Path) {
         writeln!(&mut manifest, "{digest}  {name}").unwrap();
     }
     fs::write(dir.join("unicode-alias-indexed.sha256"), manifest).unwrap();
+    let partition = oracle("bash")
+        .args(["-s", "--"])
+        .arg(dir)
+        .stdin(include_str!("../tests/support/casefold_partition_guest.sh").as_bytes())
+        .output();
+    assert!(
+        partition.status.success(),
+        "partition reference: {}{}",
+        String::from_utf8_lossy(&partition.stdout),
+        String::from_utf8_lossy(&partition.stderr)
+    );
     println!(
-        "Linux verified the non-strict Unicode 12.1 profile, indexed alias, and unchanged image"
+        "Linux verified the non-strict profile, GPT partition bytes, cold indexed alias, and unchanged disk"
     );
 }
 

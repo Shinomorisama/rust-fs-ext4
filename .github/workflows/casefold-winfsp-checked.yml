@@ -15,6 +15,7 @@ on:
       - tests/casefold_fixture_guest.py
       - tests/support/casefold_content_guest.py
       - tests/support/casefold_fixture_format.rs
+      - tests/support/casefold_partition_guest.sh
   workflow_dispatch:
     inputs:
       adapter_patch:
@@ -74,6 +75,7 @@ jobs:
           cp test-disks/casefold-oracle-profile.json "$evidence/oracle-profile.json"
           (cd "$evidence" && sha256sum fixture.img > fixture.sha256)
           (cd tmp/non-strict-casefold && sha256sum -c unicode-alias-indexed.sha256)
+          (cd tmp/non-strict-casefold && sha256sum -c partition.sha256)
           cp "$evidence"/{source-commit.txt,harness-commit.txt,oracle-profile.json} tmp/non-strict-casefold/
       - name: Verify fixture VM shutdown
         if: always() && steps.fixture.outcome != 'skipped'
@@ -759,6 +761,20 @@ jobs:
           python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" $image "$evidence/pinned" --verify-public-mount --non-strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" $image "$evidence/scratch" --verify-public-mount --non-strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify public Windows mounts through GPT partition 1
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          $build = "$env:RUNNER_TEMP/winfsp-return-build"
+          $image = "$env:RUNNER_TEMP/winfsp-return-non-strict"
+          $evidence = "$env:RUNNER_TEMP/winfsp-return-evidence/public-mount-partitioned"
+          New-Item -ItemType Directory -Path "$evidence/pinned", "$evidence/scratch" | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" $image "$evidence/pinned" --verify-public-mount --non-strict --partitioned
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" $image "$evidence/scratch" --verify-public-mount --non-strict --partitioned
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stage the image from the recorded listing failure
         if: github.event.before == 'b1a4cb6c0ade84513b43a6b16e54d94609fc56ba'
