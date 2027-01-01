@@ -12,16 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · verify Windows selects the requested partition on a two-partition image.**
-Confirm the [single-partition public mount result](#public-windows-mount-policy-through-gpt-partition-1).
+**Next `do next` · verify an ordinary Windows write stays within its GPT partition.**
+Confirm the [two-partition selection result](#windows-selects-the-requested-gpt-partition).
 Resolve the first demonstrated failure if the paired check fails.
-Build a disposable GPT image with an ordinary ext4 fixture first and the
-checked non-strict casefold fixture second. Give each volume a different
-known file and verify both slices in the pinned Linux VM. Mount each
-partition read-only through the public Windows command and verify its
-own file, the absence of the other volume's file and clean release.
-Require writable refusal for the casefold partition and an unchanged
-whole-disk digest. Keep the private copy probe scoped to its strict fixture.
+Reuse a disposable two-partition GPT fixture. Mount ordinary partition 1
+with the public Windows writable command, create and flush one small
+file, then cleanly release it. In the pinned Linux VM, verify the new file
+and a clean filesystem check for partition 1. Require partition 2 and
+all bytes outside partition 1 to match the original disk. Keep public
+casefold writes blocked and the private probe scoped to its strict fixture.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -42,13 +41,13 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | Stage | Purpose | Current evidence and remaining work |
 |---|---|---|
 | 0 | Establish Linux reference behavior | Four [fixture profiles](CASEFOLD-STAGE0.md), the strict empty create, sparse resize, full 5,123-byte content write and modification-time update are verified. |
-| 1 | Recognize filesystem and directory policy | Both public Windows builds refused writable access and returned the indexed alias read-only on the populated strict and non-strict raw images. The single-partition check is pending at push. |
+| 1 | Recognize filesystem and directory policy | Both public Windows builds refused writable access and returned the indexed alias read-only on strict and non-strict raw images and a single GPT partition. The two-partition selection check is pending at push. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Both platforms resolved the decomposed Unicode alias in small and indexed directories, and kept the two ordinary sibling spellings distinct. Scratch Windows continuation returned all 1,002 names in 27 responses on fresh and archived images. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback, ordinary sibling lookup and scratch indexed continuation passed. Both public Windows builds verified writable refusal and indexed readback on the strict and non-strict raw images. The single-partition check is pending at push. Production integration and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback, ordinary sibling lookup and scratch indexed continuation passed. Public Windows writable refusal and indexed readback passed on raw images and GPT partition 1. Two-partition selection is pending at push. Production integration and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -177,6 +176,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows selects the requested GPT partition
+
+The pinned Linux VM builds an 84 MiB GPT disk with a checked 16 MiB
+ordinary ext4 image first and the same checked 64 MiB non-strict casefold
+image second. It verifies both partition ranges and compares each
+read-only mapping with its checker-verified raw image. The ordinary
+volume contains `ordinary-marker.txt`, and the casefold volume contains
+the indexed Unicode alias. Each volume must omit the other's marker.
+
+Both Windows builds mount partition 1 read-only and verify its marker,
+inode and clean release. They then require the public writable mount
+of partition 2 to reach the casefold feature refusal. A read-only retry
+must match the indexed alias payload and inode. Every release must
+preserve the whole-disk digest. Exact-source CI is pending at push.
+Local evidence is under
+`casefold-evidence/checked-recovery-admission/winfsp-paired-partition-mount/`.
+
 ### Public Windows mount policy through GPT partition 1
 
 The pinned Linux VM wraps the checked 64 MiB non-strict ext4 image in
@@ -192,8 +208,14 @@ compare the embedded filesystem digest. They use the public `--part 1`
 route on disposable disk copies. The writable attempt must reach the
 selected partition, refuse the casefold bit, and leave the drive absent.
 The read-only retry must return the same alias inode and bytes, release
-the drive and preserve the whole-disk digest. Exact-source CI is
-pending at push. Local evidence is under
+the drive and preserve the whole-disk digest. Source `d8f78e3` passed
+[WinFsp integration](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52804480039),
+[strict Linux comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52804479973)
+and [full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/52804480068).
+Fixture artifact **18263896691** and Windows return artifact
+**18264561571** verify the GPT bounds, exact embedded bytes, exit 1
+for both writable attempts and clean read-only release at inode 20.
+Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-partitioned-public-mount/`.
 
 ### Public Windows mount policy on the non-strict profile

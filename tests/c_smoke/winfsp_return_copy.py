@@ -18,6 +18,8 @@ UNICODE_STORED = "Caf\u00e9"
 UNICODE_PAYLOAD = b"casefold composed Unicode payload\n"
 ORDINARY_PAYLOADS = {"ReadMe": b"ordinary mixed case\n", "README": b"ordinary uppercase\n"}
 CASEFOLD_REFUSAL = "unsupported INCOMPAT features: 0x00020000"
+ORDINARY_PARTITION_MARKER = "ordinary-marker.txt"
+ORDINARY_PARTITION_PAYLOAD = b"Ordinary GPT partition one\n"
 
 
 def checked_build(executable: Path, comparison: Path, source: str, image_source: str | None = None) -> str:
@@ -155,9 +157,11 @@ def checked_non_strict_inputs(executable: Path, comparison: Path, source: str):
     return image, image_digest, executable_digest, expected
 
 
-def checked_partition_inputs(comparison: Path, filesystem_digest: str, expected_alias):
+def checked_partition_inputs(comparison: Path, filesystem_digest: str, expected_alias, paired: bool = False):
+    if paired:
+        comparison = comparison / "paired"
     image = comparison / "disk.img"
-    require(image.stat().st_size == 68 * 1024 * 1024, "Unexpected whole-disk image length")
+    require(image.stat().st_size == (84 if paired else 68) * 1024 * 1024, "Unexpected whole-disk image length")
     disk_digest = sha256(image)
     table_report = comparison / "partition-table.json"
     alias_report = comparison / "partition-alias.json"
@@ -165,33 +169,38 @@ def checked_partition_inputs(comparison: Path, filesystem_digest: str, expected_
         line.split()[::-1]
         for line in (comparison / "partition.sha256").read_text(encoding="utf-8").splitlines()
     )
-    require(
-        manifest == {image.name: disk_digest, table_report.name: sha256(table_report), alias_report.name: sha256(alias_report)},
-        "Partitioned Linux fixture or report digest mismatch",
-    )
+    expected_digests = {image.name: disk_digest, table_report.name: sha256(table_report), alias_report.name: sha256(alias_report)}
+    if paired:
+        for name in ("ordinary.img", "ordinary-marker.json", "ordinary.e2fsck.txt"):
+            expected_digests[name] = sha256(comparison / name)
+    require(manifest == expected_digests, "Partitioned Linux fixture or report digest mismatch")
     table = json.loads(table_report.read_text(encoding="utf-8"))["partitiontable"]
     require(
         table["label"] == "gpt" and table["unit"] == "sectors" and table["sectorsize"] == 512
-        and len(table["partitions"]) == 1,
-        "Expected one GPT partition with 512-byte sectors",
+        and len(table["partitions"]) == (2 if paired else 1),
+        "Unexpected GPT partition count or sector size",
     )
-    partition = table["partitions"][0]
-    start, sectors = partition["start"], partition["size"]
+    expected_layout = [(2048, 32768), (34816, 131072)] if paired else [(2048, 131072)]
     require(
-        (start, sectors) == (2048, 131072)
-        and table["firstlba"] <= start
-        and start + sectors - 1 <= table["lastlba"]
-        and partition["type"].upper() == "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        [(part["start"], part["size"]) for part in table["partitions"]] == expected_layout
+        and table["firstlba"] <= expected_layout[0][0]
+        and sum(expected_layout[-1]) - 1 <= table["lastlba"]
+        and all(part["type"].upper() == "0FC63DAF-8483-4772-8E79-3D69D8477DE4" for part in table["partitions"]),
         "Unexpected Linux partition boundaries or type",
     )
+    start, sectors = expected_layout[-1]
     with image.open("rb") as stream:
+        if paired:
+            stream.seek(2048 * 512)
+            ordinary_digest = hash_bytes(stream.read(32768 * 512)).hexdigest()
+            require(ordinary_digest == manifest["ordinary.img"], "Ordinary partition bytes differ from Linux input")
         stream.seek(start * 512)
         observed_digest = hash_bytes(stream.read(sectors * 512)).hexdigest()
     require(observed_digest == filesystem_digest, "Partition bytes differ from the checked ext4 image")
     require(json.loads(alias_report.read_text(encoding="utf-8")) == expected_alias,
             "Partition alias differs from the checked ext4 image")
     return image, disk_digest, {
-        "partition": 1,
+        "partition": 2 if paired else 1,
         "partition_start_sector": start,
         "partition_sectors": sectors,
         "partition_sha256": filesystem_digest,
@@ -272,8 +281,38 @@ def check_refusal(returncode: int, transcript: str, drives: int, before: str, af
     require(after == before, "Public writable mount attempt changed the image")
 
 
+def require_absent(path: Path) -> None:
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return
+    raise RuntimeError(f"Unexpected entry from the other partition: {path.name}")
+
+
+def verify_ordinary_partition(kernel, command, comparison: Path, disposable: Path, disk_digest: str, output: Path) -> None:
+    expected = json.loads((comparison / "paired" / "ordinary-marker.json").read_text(encoding="utf-8"))
+    with mounted(kernel, [*command, "--part", "1", "--ro"], "RO", output / "ordinary-mount.log") as root:
+        with (root / ORDINARY_PARTITION_MARKER).open("rb") as stream:
+            payload = stream.read()
+            entry = os.fstat(stream.fileno())
+        require(payload == ORDINARY_PARTITION_PAYLOAD, "Windows partition 1 payload differs")
+        require_absent(root / "fold_indexed")
+    released = sha256(disposable)
+    require(released == disk_digest, "Windows partition 1 read-only release changed the disk")
+    result = {
+        "inode": entry.st_ino, "size": entry.st_size, "payload_sha256": hash_bytes(payload).hexdigest(),
+        "casefold_directory_absent": True,
+    }
+    require(result == expected, "Windows partition 1 marker differs from the Linux report")
+    (output / "ordinary-marker.bin").write_bytes(payload)
+    (output / "ordinary-return.json").write_text(json.dumps(dict(
+        result, partition=1, drive_removed=True, image_sha256=disk_digest, released_sha256=released,
+    ), indent=2) + "\n", encoding="utf-8")
+
+
 def verify_public_mount(
-    executable: Path, comparison: Path, output: Path, source: str, non_strict: bool, partitioned: bool = False
+    executable: Path, comparison: Path, output: Path, source: str, non_strict: bool,
+    partitioned: bool = False, paired: bool = False,
 ) -> None:
     if non_strict:
         image, image_digest, executable_digest, expected = checked_non_strict_inputs(executable, comparison, source)
@@ -282,9 +321,9 @@ def verify_public_mount(
         expected = checked_unicode_inputs(comparison, image_digest, native["names"], "unicode-alias-indexed")
     profile = "non-strict-4k" if non_strict else "strict-4k"
     partition = {}
-    if partitioned:
-        image, image_digest, partition = checked_partition_inputs(comparison, image_digest, expected)
-        profile = "non-strict-4k-gpt"
+    if partitioned or paired:
+        image, image_digest, partition = checked_partition_inputs(comparison, image_digest, expected, paired)
+        profile = "non-strict-4k-gpt-paired" if paired else "non-strict-4k-gpt"
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     with TemporaryDirectory(dir=output) as work:
         disposable = Path(work) / image.name
@@ -293,7 +332,9 @@ def verify_public_mount(
         before_drives = kernel.GetLogicalDrives()
         require(before_drives != 0 and before_drives & DRIVE_MASK == 0, f"Could not confirm {DRIVE} is free")
         command = [str(executable), "mount", str(disposable), "--drive", DRIVE]
-        if partitioned:
+        if paired:
+            verify_ordinary_partition(kernel, command, comparison, disposable, image_digest, output)
+        if partition:
             command.extend(["--part", str(partition["partition"])])
         refusal_log = output / "rw-refusal.log"
         with refusal_log.open("wb") as log:
@@ -305,8 +346,9 @@ def verify_public_mount(
         after_drives = kernel.GetLogicalDrives()
         refused_digest = sha256(disposable)
         check_refusal(result.returncode, transcript, after_drives, image_digest, refused_digest)
-        if partitioned:
-            require("mount_rw partition 1 (" in transcript, "Writable refusal did not reach partition 1")
+        if partition:
+            require(f"mount_rw partition {partition['partition']} (" in transcript,
+                    "Writable refusal did not reach the requested partition")
         print(transcript, end="", flush=True)
         (output / "refusal.json").write_text(json.dumps({
             "source": source,
@@ -330,6 +372,8 @@ def verify_public_mount(
             require(payload == UNICODE_PAYLOAD, "Windows alias bytes differ after writable refusal")
             require((entry.st_ino, entry.st_size) == (expected["inode"], expected["size"]),
                     "Windows alias identity differs after writable refusal")
+            if paired:
+                require_absent(root / ORDINARY_PARTITION_MARKER)
         released_digest = sha256(disposable)
         require(released_digest == refused_digest == sha256(image),
                 "Windows mount or release changed the Linux-verified bytes")
@@ -349,6 +393,7 @@ def verify_public_mount(
             "inode": entry.st_ino,
             "size": entry.st_size,
             "payload_sha256": hash_bytes(payload).hexdigest(),
+            **({"ordinary_marker_absent": True} if paired else {}),
             **partition,
         }, indent=2) + "\n", encoding="utf-8")
     print("Verified public writable refusal, indexed alias readback and byte-identical release")
@@ -479,15 +524,17 @@ if __name__ == "__main__":
     modes.add_argument("--unicode-alias-indexed", dest="unicode_case", action="store_const", const="unicode-alias-indexed")
     parser.add_argument("--expect-cutoff", action="store_true")
     parser.add_argument("--non-strict", action="store_true", help="Use the generated non-strict public mount fixture")
-    parser.add_argument("--partitioned", action="store_true", help="Use partition 1 of the non-strict GPT fixture")
+    partitions = parser.add_mutually_exclusive_group()
+    partitions.add_argument("--partitioned", action="store_true", help="Use partition 1 of the single-partition GPT fixture")
+    partitions.add_argument("--paired-partitions", action="store_true", help="Verify both partitions of the paired GPT fixture")
     parser.add_argument("--image-source", help="Recorded source revision of a replayed fixture")
     args = parser.parse_args()
     if args.expect_cutoff and args.unicode_case != "unicode-alias-indexed":
         parser.error("--expect-cutoff requires --unicode-alias-indexed")
     if args.non_strict and not args.verify_public_mount:
         parser.error("--non-strict requires --verify-public-mount")
-    if args.partitioned and not args.non_strict:
-        parser.error("--partitioned requires --non-strict")
+    if (args.partitioned or args.paired_partitions) and not args.non_strict:
+        parser.error("Partition checks require --non-strict")
     executable = args.executable.resolve(strict=True)
     comparison = args.comparison.resolve(strict=True)
     output = args.output.resolve(strict=True)
@@ -495,7 +542,7 @@ if __name__ == "__main__":
     if args.ordinary_siblings:
         return_ordinary(executable, comparison, output, source)
     elif args.verify_public_mount:
-        verify_public_mount(executable, comparison, output, source, args.non_strict, args.partitioned)
+        verify_public_mount(executable, comparison, output, source, args.non_strict, args.partitioned, args.paired_partitions)
     else:
         return_copy(executable, comparison, output, source, args.linux_edit, args.unicode_case,
                     args.expect_cutoff, args.image_source)

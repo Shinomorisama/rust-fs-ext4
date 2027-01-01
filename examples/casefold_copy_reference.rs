@@ -182,20 +182,58 @@ fn non_strict_reference(dir: &Path) {
         writeln!(&mut manifest, "{digest}  {name}").unwrap();
     }
     fs::write(dir.join("unicode-alias-indexed.sha256"), manifest).unwrap();
-    let partition = oracle("bash")
-        .args(["-s", "--"])
-        .arg(dir)
-        .stdin(include_str!("../tests/support/casefold_partition_guest.sh").as_bytes())
-        .output();
-    assert!(
-        partition.status.success(),
-        "partition reference: {}{}",
-        String::from_utf8_lossy(&partition.stdout),
-        String::from_utf8_lossy(&partition.stderr)
-    );
+    prepare_ordinary_partition(&dir.join("paired"));
+    for layout in ["single", "paired"] {
+        let partition = oracle("bash")
+            .args(["-s", "--"])
+            .arg(dir)
+            .arg(layout)
+            .stdin(include_str!("../tests/support/casefold_partition_guest.sh").as_bytes())
+            .output();
+        assert!(
+            partition.status.success(),
+            "{layout} partition reference: {}{}",
+            String::from_utf8_lossy(&partition.stdout),
+            String::from_utf8_lossy(&partition.stderr)
+        );
+    }
     println!(
         "Linux verified the non-strict profile, GPT partition bytes, cold indexed alias, and unchanged disk"
     );
+}
+
+#[cfg(unix)]
+fn prepare_ordinary_partition(dir: &Path) {
+    fs::create_dir(dir).unwrap();
+    let path = dir.join("ordinary.img");
+    let image = path.to_str().unwrap();
+    fs::File::create_new(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    let created = oracle("mke2fs")
+        .args([
+            "-q", "-F", "-t", "ext4", "-b", "4096", "-I", "256", "-m", "0",
+            "-O", "none,has_journal,extent,64bit,dir_index,filetype,sparse_super,large_file,huge_file,metadata_csum",
+            "-E", "lazy_itable_init=0,lazy_journal_init=0", image,
+        ])
+        .output();
+    assert!(
+        created.status.success(),
+        "ordinary fixture: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    save(
+        dir,
+        "ordinary-populate",
+        guest_kernel_write(
+            image,
+            r#"printf 'Ordinary GPT partition one\n' > "$MNT/ordinary-marker.txt""#,
+        ),
+    );
+    let report = oracle("e2fsck").args(["-fn", image]).judged();
+    fs::write(dir.join("ordinary.e2fsck.txt"), report.report()).unwrap();
+    report.clean("ordinary GPT partition");
 }
 
 #[cfg(unix)]
