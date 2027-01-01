@@ -787,7 +787,11 @@ jobs:
           $image = "$env:RUNNER_TEMP/winfsp-return-non-strict"
           $evidence = "$env:RUNNER_TEMP/winfsp-return-evidence/public-mount-paired"
           New-Item -ItemType Directory -Path "$evidence/pinned", "$evidence/scratch" | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" $image "$evidence/pinned" --verify-paired-ordinary-mount
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/c_smoke/winfsp_return_copy.py "$build/ext4.exe" $image "$evidence/pinned" --verify-public-mount --non-strict --paired-partitions
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" $image "$evidence/scratch" --verify-paired-ordinary-mount
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" $image "$evidence/scratch" --verify-public-mount --non-strict --paired-partitions
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

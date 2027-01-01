@@ -289,16 +289,24 @@ def require_absent(path: Path) -> None:
     raise RuntimeError(f"Unexpected entry from the other partition: {path.name}")
 
 
-def verify_ordinary_partition(kernel, command, comparison: Path, disposable: Path, disk_digest: str, output: Path) -> None:
+def verify_ordinary_partition(executable: Path, comparison: Path, output: Path, source: str) -> None:
+    _, filesystem_digest, executable_digest, alias = checked_non_strict_inputs(executable, comparison, source)
+    disk, disk_digest, _ = checked_partition_inputs(comparison, filesystem_digest, alias, paired=True)
     expected = json.loads((comparison / "paired" / "ordinary-marker.json").read_text(encoding="utf-8"))
-    with mounted(kernel, [*command, "--part", "1", "--ro"], "RO", output / "ordinary-mount.log") as root:
-        with (root / ORDINARY_PARTITION_MARKER).open("rb") as stream:
-            payload = stream.read()
-            entry = os.fstat(stream.fileno())
-        require(payload == ORDINARY_PARTITION_PAYLOAD, "Windows partition 1 payload differs")
-        require_absent(root / "fold_indexed")
-    released = sha256(disposable)
-    require(released == disk_digest, "Windows partition 1 read-only release changed the disk")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    with TemporaryDirectory(dir=output) as work:
+        disposable = Path(work) / disk.name
+        shutil.copyfile(disk, disposable)
+        require(sha256(disposable) == disk_digest, "Windows partition 1 copy differs from Linux input")
+        command = [str(executable), "mount", str(disposable), "--drive", DRIVE, "--part", "1", "--ro"]
+        with mounted(kernel, command, "RO", output / "ordinary-mount.log") as root:
+            with (root / ORDINARY_PARTITION_MARKER).open("rb") as stream:
+                payload = stream.read()
+                entry = os.fstat(stream.fileno())
+            require(payload == ORDINARY_PARTITION_PAYLOAD, "Windows partition 1 payload differs")
+            require_absent(root / "fold_indexed")
+        released = sha256(disposable)
+        require(released == disk_digest, "Windows partition 1 read-only release changed the disk")
     result = {
         "inode": entry.st_ino, "size": entry.st_size, "payload_sha256": hash_bytes(payload).hexdigest(),
         "casefold_directory_absent": True,
@@ -307,6 +315,7 @@ def verify_ordinary_partition(kernel, command, comparison: Path, disposable: Pat
     (output / "ordinary-marker.bin").write_bytes(payload)
     (output / "ordinary-return.json").write_text(json.dumps(dict(
         result, partition=1, drive_removed=True, image_sha256=disk_digest, released_sha256=released,
+        source=source, executable_sha256=executable_digest,
     ), indent=2) + "\n", encoding="utf-8")
 
 
@@ -332,8 +341,6 @@ def verify_public_mount(
         before_drives = kernel.GetLogicalDrives()
         require(before_drives != 0 and before_drives & DRIVE_MASK == 0, f"Could not confirm {DRIVE} is free")
         command = [str(executable), "mount", str(disposable), "--drive", DRIVE]
-        if paired:
-            verify_ordinary_partition(kernel, command, comparison, disposable, image_digest, output)
         if partition:
             command.extend(["--part", str(partition["partition"])])
         refusal_log = output / "rw-refusal.log"
@@ -519,6 +526,7 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--linux-edit", action="store_true")
     modes.add_argument("--ordinary-siblings", action="store_true")
+    modes.add_argument("--verify-paired-ordinary-mount", action="store_true")
     modes.add_argument("--verify-public-mount", action="store_true")
     modes.add_argument("--unicode-alias", dest="unicode_case", action="store_const", const="unicode-alias")
     modes.add_argument("--unicode-alias-indexed", dest="unicode_case", action="store_const", const="unicode-alias-indexed")
@@ -541,6 +549,8 @@ if __name__ == "__main__":
     source = os.environ["GITHUB_SHA"]
     if args.ordinary_siblings:
         return_ordinary(executable, comparison, output, source)
+    elif args.verify_paired_ordinary_mount:
+        verify_ordinary_partition(executable, comparison, output, source)
     elif args.verify_public_mount:
         verify_public_mount(executable, comparison, output, source, args.non_strict, args.partitioned, args.paired_partitions)
     else:

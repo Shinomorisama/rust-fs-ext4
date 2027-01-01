@@ -189,7 +189,12 @@ Both Windows builds mount partition 1 read-only and verify its marker,
 inode and clean release. They then require the public writable mount
 of partition 2 to reach the casefold feature refusal. A read-only retry
 must match the indexed alias payload and inode. Every release must
-preserve the whole-disk digest. Exact-source CI is pending at push.
+preserve the whole-disk digest. The [first focused run](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53108103031)
+and its failed-job retry reached both selected filesystems but timed
+out releasing the second mount from the same verifier process. The
+revised check launches a fresh verifier for each partition, with both
+copies bound to the same whole-disk digest. Exact-source CI is
+pending at push.
 Local evidence is under
 `casefold-evidence/checked-recovery-admission/winfsp-paired-partition-mount/`.
 
