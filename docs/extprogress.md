@@ -12,13 +12,13 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · run the strict copy from a separate Windows process.**
-Use the [opt-in lifecycle review](#the-strict-windows-copy-needs-a-caller-controlled-checked-mount).
-In the CI scratch adapter, let the existing private host own the verified
-disposable raw fixture from mount readiness through an explicit release
-request. Have a separate process in the same Windows VM drive the existing
-fixed `CopyFileW`, alias and flush sequence. Require drive removal, checked
-finish and cold readback with a clean filesystem in the pinned Linux VM.
+**Next `do next` · verify external client disconnect preserves recovery.**
+Confirm the [separate-process strict copy](#a-separate-windows-process-copies-and-releases-the-strict-fixture)
+and resolve the first demonstrated failure if the exact run fails. After
+it passes, repeat on a disposable copy of the same strict fixture. Close
+the client control channel after the file flush and before requesting
+release. Require drive removal, a failed release result, preserved recovery
+state and verified committed bytes after recovery in the pinned Linux VM.
 Retain the public writable casefold refusal and the fixed probe scope.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
@@ -46,7 +46,7 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. The ordinary Windows GPT write stayed inside the selected partition. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write, and recovered the tested private Windows flush failure. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback, ordinary sibling lookup and scratch indexed continuation passed. The ordinary GPT round trip passed. A caller-controlled checked WinFsp session is the first missing opt-in lifecycle step. Production integration and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback, ordinary sibling lookup and scratch indexed continuation passed. The ordinary GPT round trip passed. The caller-controlled checked WinFsp run is pending at push. Production integration and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -174,6 +174,25 @@ run, while the focused comparisons took about four minutes and ran concurrently.
    completed copy and recovery scenarios, with no inferred stage percentage.
 
 ## Evidence log
+
+### A separate Windows process copies and releases the strict fixture
+
+The scratch adapter owns an exclusive copy of the same-run strict raw
+fixture and reports WinFsp readiness from its own process. A separate
+Windows client uses native `CopyFileW` for the 5,123-byte copy, tries the
+alternate spelling as a duplicate, reopens the original inode through
+that spelling and flushes the file. The host measures zero writes and
+flushes for the duplicate and exactly one backing flush for the file.
+It stops WinFsp and consumes the checked session after an explicit release
+request. Both process IDs, the callback order, drive removal and the
+released image digest are retained.
+
+The pinned Linux VM cold-opens the alias first, verifies exact filename,
+file identity, contents and timestamps, and checks allocation deltas and
+all five filesystem checker passes. The comparison binds the Windows
+inode generation to the released image. Exact-source CI is pending at
+push. The existing in-process copy, failed-flush recovery and public
+casefold refusal remain regression controls.
 
 ### The strict Windows copy needs a caller-controlled checked mount
 

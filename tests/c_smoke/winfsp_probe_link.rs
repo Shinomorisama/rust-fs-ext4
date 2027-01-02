@@ -139,6 +139,8 @@ enum Mode {
     HostFlushFailure,
     #[cfg(windows)]
     NativeCopy,
+    #[cfg(windows)]
+    ExternalCopy,
 }
 
 pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
@@ -156,6 +158,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Some("--casefold-probe-host-flush-failure") => Mode::HostFlushFailure,
         #[cfg(windows)]
         Some("--casefold-probe-native-copy") => Mode::NativeCopy,
+        #[cfg(windows)]
+        Some("--casefold-probe-external-copy") => Mode::ExternalCopy,
         _ => return Ok(false),
     };
     anyhow::ensure!(args.next().is_none(), "the probe takes no image path");
@@ -178,6 +182,8 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
         Mode::HostFlushFailure => "host-flush-failed.img",
         #[cfg(windows)]
         Mode::NativeCopy => "native-copy.img",
+        #[cfg(windows)]
+        Mode::ExternalCopy => "external-copy.img",
     };
     let released = root.join("winfsp-probe-build").join(output);
     let metadata = fs::symlink_metadata(&fixture)?;
@@ -234,13 +240,14 @@ pub(crate) fn run_if_requested() -> anyhow::Result<bool> {
     #[cfg(windows)]
     if matches!(
         mode,
-        Mode::HostCopy | Mode::HostFlushFailure | Mode::NativeCopy
+        Mode::HostCopy | Mode::HostFlushFailure | Mode::NativeCopy | Mode::ExternalCopy
     ) {
         let fixture_superblock = fs_ext4::Superblock::parse(original[1024..2048].to_vec())?;
         let copy_mode = match mode {
             Mode::HostCopy => host::CopyMode::Scripted,
             Mode::HostFlushFailure => host::CopyMode::FailedFlush,
             Mode::NativeCopy => host::CopyMode::Native,
+            Mode::ExternalCopy => host::CopyMode::External,
             _ => unreachable!(),
         };
         host::check_copy(probe, &fixture_superblock, &counts, &released, copy_mode)?;

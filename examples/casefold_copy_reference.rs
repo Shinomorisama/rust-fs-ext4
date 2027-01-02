@@ -702,6 +702,7 @@ enum CopyRelease {
     ProbeMtime,
     ProbeFlush,
     NativeProbeCopy,
+    ExternalProbeCopy,
 }
 
 #[cfg(unix)]
@@ -748,6 +749,11 @@ fn compare_copy_release(dir: &Path, step: CopyRelease) {
             "native-copy",
             "native-copy",
             "Linux verifies all 5123 bytes and timestamps after the native Windows copy and release",
+        ),
+        CopyRelease::ExternalProbeCopy => (
+            "external-copy",
+            "external-copy",
+            "Linux verifies the external Windows copy after explicit checked release",
         ),
     };
     let input = fs::read(dir.join("fixture.img")).unwrap();
@@ -995,6 +1001,9 @@ fn main() {
             return compare_copy_release(&dir, CopyRelease::NativeProbeCopy)
         }
         Some("--linux-edit-native-copy") => return compare_linux_edit(&dir),
+        Some("--external-probe-copy") => {
+            return compare_copy_release(&dir, CopyRelease::ExternalProbeCopy);
+        }
         Some("--callback-flush") => return compare_copy_release(&dir, CopyRelease::CallbackFlush),
         None => ("linux", "cold"),
         Some("--staged") => ("staged", "cold"),

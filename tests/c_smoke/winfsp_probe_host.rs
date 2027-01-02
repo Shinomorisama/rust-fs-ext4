@@ -9,7 +9,7 @@ use fs_ext4::inode::Inode;
 use fs_ext4::{jbd2, Error, Filesystem, InodeRef, Superblock};
 use std::ffi::c_void;
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
@@ -53,6 +53,13 @@ pub(super) enum CopyMode {
     Scripted,
     FailedFlush,
     Native,
+    External,
+}
+
+impl CopyMode {
+    fn is_native(self) -> bool {
+        matches!(self, Self::Native | Self::External)
+    }
 }
 
 type CopyTrace = Arc<Mutex<Vec<String>>>;
@@ -549,7 +556,7 @@ fn serve(
         Context {
             session: Arc::clone(&session),
             writable: copy.is_some(),
-            native_copy: copy.is_some_and(|(_, mode, _)| matches!(mode, CopyMode::Native)),
+            native_copy: copy.is_some_and(|(_, mode, _)| mode.is_native()),
             total_size: fixture.blocks_count * block_size,
             free_size: fixture.free_blocks_count * block_size,
             trace: trace.clone(),
@@ -567,10 +574,14 @@ fn serve(
                     CopyMode::Scripted => copy_through_windows(counts, FlushMode::Succeed),
                     CopyMode::FailedFlush => copy_through_windows(counts, FlushMode::Fail),
                     CopyMode::Native => copy_native(counts, released, trace.as_ref()),
+                    CopyMode::External => serve_external(counts, trace.as_ref().unwrap()),
                 })
                 .transpose()
             });
             host.stop();
+            if let Some(trace) = &trace {
+                record(trace, "op=host_stopped status=0x00000000".to_owned());
+            }
             paths
         });
     host.unmount();
@@ -604,7 +615,7 @@ pub(super) fn check_copy(
     released: &Path,
     mode: CopyMode,
 ) -> Result<()> {
-    let trace = matches!(mode, CopyMode::Native).then(|| Arc::new(Mutex::new(Vec::new())));
+    let trace = mode.is_native().then(|| Arc::new(Mutex::new(Vec::new())));
     let result = serve(
         probe,
         fixture,
@@ -669,10 +680,10 @@ pub(super) fn check_copy(
             save_native_trace(trace, released)?;
         }
         finish?;
-        let sidecar = if matches!(mode, CopyMode::Native) {
-            "native-copy-before.json"
-        } else {
-            "host-copy-before.json"
+        let sidecar = match mode {
+            CopyMode::Native => "native-copy-before.json",
+            CopyMode::External => "external-copy-before.json",
+            _ => "host-copy-before.json",
         };
         (attr, sidecar, String::new())
     };
@@ -697,10 +708,71 @@ pub(super) fn check_copy(
 
 fn save_native_trace(trace: &CopyTrace, released: &Path) -> io::Result<()> {
     let lines = trace.lock().unwrap_or_else(|error| error.into_inner());
+    let stem = released.file_stem().unwrap().to_string_lossy();
     fs::write(
-        released.with_file_name("native-copy-trace.txt"),
+        released.with_file_name(format!("{stem}-trace.txt")),
         lines.join("\n") + "\n",
     )
+}
+
+fn serve_external(counts: &IoCounts, trace: &CopyTrace) -> Result<FlushObservation> {
+    let mut input = io::stdin().lock();
+    let mut command = String::new();
+    let mut receive = || -> Result<String> {
+        command.clear();
+        anyhow::ensure!(
+            input.read_line(&mut command)? != 0,
+            "external client disconnected"
+        );
+        Ok(command.trim_end().to_owned())
+    };
+    let pid = std::process::id();
+    record(trace, format!("op=mount_ready status=0x00000000 pid={pid}"));
+    println!("casefold probe ready pid={pid}");
+    io::stdout().flush()?;
+    anyhow::ensure!(receive()? == "duplicate", "expected duplicate-copy request");
+    let before_duplicate = device_counts(counts);
+    record(trace, "op=CopyFileW win32=0".to_owned());
+    record(
+        trace,
+        format!("op=duplicate_begin destination={ALIAS} fail_if_exists=true"),
+    );
+    println!("casefold probe duplicate ready");
+    io::stdout().flush()?;
+
+    let reply = receive()?;
+    let code = match reply.as_str() {
+        "flush 80" => ERROR_FILE_EXISTS.0,
+        "flush 183" => ERROR_ALREADY_EXISTS.0,
+        _ => anyhow::bail!("expected flush request after duplicate refusal"),
+    };
+    let before_flush = device_counts(counts);
+    anyhow::ensure!(
+        before_flush == before_duplicate,
+        "external duplicate caused writes or flushes"
+    );
+    record(
+        trace,
+        format!("op=duplicate_end win32={code} writes=0 flushes=0 failed_flushes=0"),
+    );
+    println!("casefold probe flush ready");
+    io::stdout().flush()?;
+
+    anyhow::ensure!(receive()? == "release", "expected explicit release request");
+    let after = device_counts(counts);
+    let [writes, flushes, failed] = before_flush;
+    anyhow::ensure!(
+        after == [writes, flushes + 1, failed],
+        "external client did not cause exactly one backing flush and zero writes"
+    );
+    record(
+        trace,
+        "op=release_requested status=0x00000000 writes=0 flushes=1".to_owned(),
+    );
+    Ok(FlushObservation {
+        after,
+        windows_error: 0,
+    })
 }
 
 fn check_mounted_paths() -> Result<()> {

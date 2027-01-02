@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/casefold-winfsp-checked.yml
       - tests/c_smoke/winfsp_checked.py
+      - tests/c_smoke/winfsp_external_copy.py
       - tests/c_smoke/winfsp_native_trace.py
       - tests/c_smoke/winfsp_return_copy.py
       - tests/c_smoke/winfsp_partition_write.py
@@ -406,6 +407,22 @@ jobs:
               "$hash  $_"
             } | Set-Content "$evidence/native-copy.sha256"
 
+      - name: Copy and explicitly release the checked drive from a separate process
+        if: github.event_name == 'push'
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = "$env:RUNNER_TEMP/winfsp-probe-build"
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          python probe-source/tests/c_smoke/winfsp_external_copy.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @('external-copy.img', 'external-copy-before.json', 'external-copy-source.bin', 'external-copy-duplicate-source.bin', 'external-copy-trace.txt', 'external-copy.log', 'external-copy-client.json') |
+            ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath "$evidence/$_" -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $_"
+            } | Set-Content "$evidence/external-copy.sha256"
+
       - name: Retain the probe build evidence
         if: always() && steps.probe-build.outcome != 'skipped' && github.event_name == 'push'
         uses: actions/upload-artifact@v4
@@ -506,6 +523,7 @@ jobs:
           (cd "$windows" && tr -d '\r' < host-copy.sha256 | sha256sum -c -)
           (cd "$windows" && tr -d '\r' < host-flush-failed.sha256 | sha256sum -c -)
           (cd "$windows" && tr -d '\r' < native-copy.sha256 | sha256sum -c -)
+          (cd "$windows" && tr -d '\r' < external-copy.sha256 | sha256sum -c -)
           cp "$windows/driver-probe-reopen.img" "$fixture/driver-probe-reopen.img"
           cp "$windows/driver-copy-content.img" "$fixture/driver-copy-content.img"
           cp "$windows/driver-copy-timestamp.img" "$windows/driver-copy-timestamp-before.json" "$fixture/"
@@ -514,6 +532,7 @@ jobs:
           cp "$windows/host-flush-failed.img" "$fixture/driver-probe-flush-failed.img"
           cp "$windows/host-flush-failed-before.json" "$fixture/driver-probe-flush-failed-before.json"
           cp "$windows/native-copy.img" "$windows/native-copy-before.json" "$fixture/"
+          cp "$windows/external-copy.img" "$windows/external-copy-before.json" "$fixture/"
           cargo build --locked --example casefold_copy_reference
           ../fs-linux-test-harness/scripts/vm.sh session bash -euo pipefail -c '
             target/debug/examples/casefold_copy_reference --probe-reopen
@@ -522,23 +541,30 @@ jobs:
             target/debug/examples/casefold_copy_reference --probe-flush
             target/debug/examples/casefold_copy_reference --recover-failed-probe-flush
             target/debug/examples/casefold_copy_reference --native-probe-copy
+            target/debug/examples/casefold_copy_reference --external-probe-copy
             target/debug/examples/casefold_copy_reference --linux-edit-native-copy
           ' 2>&1 | tee "$fixture/windows-compare.log"
           (cd "$fixture" && sha256sum -c probe-reopen.sha256 && sha256sum -c copy-content.sha256 && sha256sum -c copy-timestamp.sha256 && sha256sum -c probe-flush.sha256)
           (cd "$fixture" && sha256sum -c probe-flush-failed-content.sha256)
           (cd "$fixture" && sha256sum -c native-copy.sha256)
+          (cd "$fixture" && sha256sum -c external-copy.sha256)
           (cd "$fixture" && sha256sum -c unicode-alias.sha256)
           (cd "$fixture" && sha256sum -c unicode-alias-indexed.sha256)
           (cd "$fixture" && sha256sum -c ordinary-siblings.sha256)
           (cd "$fixture" && sha256sum -c linux-edited-copy.sha256)
           cmp "$windows/native-copy.img" "$fixture/native-copy.img"
+          cmp "$windows/external-copy.img" "$fixture/external-copy.img"
           cmp "$windows/host-flush-failed.img" "$fixture/driver-probe-flush-failed.img"
           python3 tests/c_smoke/winfsp_native_trace.py "$windows" "$fixture" | tee -a "$fixture/windows-compare.log"
+          python3 tests/c_smoke/winfsp_native_trace.py "$windows" "$fixture" external-copy | tee -a "$fixture/windows-compare.log"
           python3 - "$fixture" "$windows" <<'PY'
           import json
           from pathlib import Path
           import struct
           import sys
+
+          sys.path.insert(0, "tests/c_smoke")
+          from winfsp_native_trace import copy_report
 
           fixture, windows = map(Path, sys.argv[1:])
           for operation, phase in [
@@ -548,8 +574,9 @@ jobs:
               ("host-copy", "driver-probe-flushed"),
               ("host-flush-failed", "cold-probe-flush"),
               ("native-copy", "native-copy"),
+              ("external-copy", "external-copy"),
           ]:
-              observed = json.loads((windows / f"{operation}.log").read_text(encoding="utf-8-sig"))
+              observed = copy_report(windows / f"{operation}.log")
               cold = json.loads((fixture / f"{phase}.json").read_text())
               inode = observed["inode"]
               assert inode == cold["inode"] == cold["alias_inode"]
@@ -558,9 +585,9 @@ jobs:
                   assert (observed["size"], observed["sectors"]) == (cold["size"], cold["sectors"]) == (5123, 16)
               if operation == "timestamp-copy":
                   assert json.loads((windows / "timestamp-flush.json").read_text()) == {"writes": 0, "flushes": 1}
-              if operation in ("host-copy", "host-flush-failed", "native-copy"):
+              if operation in ("host-copy", "host-flush-failed", "native-copy", "external-copy"):
                   assert (observed["writes"], observed["flushes"]) == (0, 1)
-              if operation in ("timestamp-copy", "host-copy", "host-flush-failed", "native-copy"):
+              if operation in ("timestamp-copy", "host-copy", "host-flush-failed", "native-copy", "external-copy"):
                   assert cold["mtime_ns"] == 1_700_000_123_456_789_100 and cold["atime_preserved"] is True
               images = [f"{phase}.img"]
               if operation == "host-flush-failed":
@@ -592,6 +619,7 @@ jobs:
           test "$status" -eq 1
           grep -Fxq 'vm: rust-fs-ext4 is not running (stopped)' tmp/strict-casefold-copy/windows-vm-status.log
       - uses: actions/upload-artifact@v4
+        if: always() && steps.compare-copy.outcome != 'skipped'
         with:
           name: winfsp-copy-probe-comparison
           path: |
@@ -627,6 +655,11 @@ jobs:
             tmp/strict-casefold-copy/native-copy-before.json
             tmp/strict-casefold-copy/native-copy.e2fsck.txt
             tmp/strict-casefold-copy/native-copy.sha256
+            tmp/strict-casefold-copy/external-copy.json
+            tmp/strict-casefold-copy/external-copy.img
+            tmp/strict-casefold-copy/external-copy-before.json
+            tmp/strict-casefold-copy/external-copy.e2fsck.txt
+            tmp/strict-casefold-copy/external-copy.sha256
             tmp/strict-casefold-copy/unicode-alias.json
             tmp/strict-casefold-copy/unicode-alias.sha256
             tmp/strict-casefold-copy/unicode-alias-indexed.json
@@ -643,6 +676,7 @@ jobs:
             tmp/strict-casefold-copy/windows-host-copy.json
             tmp/strict-casefold-copy/windows-host-flush-failed.json
             tmp/strict-casefold-copy/windows-native-copy.json
+            tmp/strict-casefold-copy/windows-external-copy.json
             tmp/strict-casefold-copy/windows-compare.log
             tmp/strict-casefold-copy/windows-vm-status.log
           if-no-files-found: error
