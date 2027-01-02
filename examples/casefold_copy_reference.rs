@@ -842,6 +842,16 @@ fn compare_linux_edit(dir: &Path) {
 #[cfg(unix)]
 fn main() {
     let mode = std::env::args().nth(1);
+    if mode.as_deref() == Some("--verify-ordinary-partition-write") {
+        let dir = fs::canonicalize("tmp/ordinary-partition-write").unwrap();
+        let path = dir.join("ordinary.img");
+        let image = path.to_str().unwrap();
+        let report = oracle("e2fsck").args(["-fn", image]).judged();
+        fs::write(dir.join("ordinary.e2fsck.txt"), report.report()).unwrap();
+        report.clean("ordinary GPT partition after a Windows write");
+        let phase = "ordinary-partition-write";
+        return save(&dir, phase, guest_kernel_read(image, &content_guest(phase)));
+    }
     if mode.as_deref() == Some("--non-strict-reference") {
         let dir = Path::new("tmp/non-strict-casefold");
         fs::create_dir_all(dir).unwrap();

@@ -83,6 +83,23 @@ elif phase == "grow":
 elif phase == "set-mtime":
     with open(alias, "rb") as stream:
         set_mtime(stream.fileno())
+elif phase == "ordinary-partition-write":
+    root = os.environ["MNT"]
+    listed = sorted(os.listdir(root))
+    assert listed == ["lost+found", "ordinary-marker.txt", "ordinary-write.bin"]
+    files = {}
+    for name, expected in [
+        ("ordinary-marker.txt", b"Ordinary GPT partition one\n"),
+        ("ordinary-write.bin", full_payload),
+    ]:
+        with open(os.path.join(root, name), "rb") as stream:
+            actual = stream.read()
+            entry = os.fstat(stream.fileno())
+        assert stat.S_ISREG(entry.st_mode) and entry.st_size == len(expected)
+        assert actual == expected
+        files[name] = {"inode": entry.st_ino, "size": entry.st_size,
+                       "payload_sha256": hashlib.sha256(actual).hexdigest()}
+    print(json.dumps({"files": files, "names": listed}, sort_keys=True))
 elif phase == "ordinary-siblings":
     directory = os.fsencode(os.environ["MNT"]) + b"/ordinary"
     files = {}

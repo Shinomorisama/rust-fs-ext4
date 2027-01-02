@@ -8,6 +8,7 @@ on:
       - tests/c_smoke/winfsp_checked.py
       - tests/c_smoke/winfsp_native_trace.py
       - tests/c_smoke/winfsp_return_copy.py
+      - tests/c_smoke/winfsp_partition_write.py
       - tests/c_smoke/winfsp_directory_continuation.patch
       - tests/c_smoke/winfsp_probe_link.rs
       - tests/c_smoke/winfsp_probe_host.rs
@@ -795,6 +796,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/c_smoke/winfsp_return_copy.py "$build/dir-continuation/ext4.exe" $image "$evidence/scratch" --verify-public-mount --non-strict --paired-partitions
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Write and flush a file on ordinary GPT partition 1
+        id: ordinary-partition-write
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          $evidence = "$env:RUNNER_TEMP/winfsp-ordinary-partition-write"
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          python tests/c_smoke/winfsp_return_copy.py "$env:RUNNER_TEMP/winfsp-return-build/ext4.exe" `
+            "$env:RUNNER_TEMP/winfsp-return-non-strict" $evidence --write-ordinary-partition
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.ordinary-partition-write.outcome != 'skipped'
+        with:
+          name: winfsp-ordinary-partition-write
+          path: ${{ runner.temp }}/winfsp-ordinary-partition-write/
+          if-no-files-found: error
+          retention-days: 30
       - name: Stage the image from the recorded listing failure
         if: github.event.before == 'b1a4cb6c0ade84513b43a6b16e54d94609fc56ba'
         timeout-minutes: 4
@@ -831,6 +851,68 @@ jobs:
         with:
           name: winfsp-copy-probe-return
           path: ${{ runner.temp }}/winfsp-return-evidence/
+          if-no-files-found: error
+          retention-days: 30
+
+  check-ordinary-partition-write:
+    needs: return-probe-to-windows
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CHORE_VERSION: "0.11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-non-strict-fixture
+          path: tmp/non-strict-casefold
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-ordinary-partition-write
+          path: tmp/winfsp-ordinary-partition-write
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-copy-probe-build
+          path: tmp/winfsp-probe-build
+      - run: scripts/ci-install-chore.sh
+      - run: chore siblings
+      - name: Verify pinned comparison dependencies
+        run: |
+          test "$(git -C ../rust-fs-core rev-parse HEAD)" = 9e900154a7dff2a6c8f136db31def33bed9f09cc
+          test "$(git -C ../fs-linux-test-harness rev-parse HEAD)" = 7e0a84291c76fe4c762143f6f6d5787cc11749e7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
+      - name: Check the released partition and compare the cold Linux readback
+        id: compare-write
+        run: |
+          set -euo pipefail
+          evidence=tmp/ordinary-partition-write
+          mkdir -p "$evidence"
+          inputs=(tmp/non-strict-casefold tmp/winfsp-ordinary-partition-write tmp/winfsp-probe-build "$evidence" "$GITHUB_SHA")
+          python3 tests/c_smoke/winfsp_partition_write.py "${inputs[@]}"
+          cargo build --locked --example casefold_copy_reference
+          ../fs-linux-test-harness/scripts/vm.sh session \
+            target/debug/examples/casefold_copy_reference --verify-ordinary-partition-write \
+            2>&1 | tee "$evidence/linux.log"
+          python3 tests/c_smoke/winfsp_partition_write.py "${inputs[@]}" --readback
+      - name: Verify comparison VM shutdown
+        if: always() && steps.compare-write.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          status=0
+          chore vm:status > tmp/ordinary-partition-write/vm-status.log 2>&1 || status=$?
+          test "$status" -eq 1
+          grep -Fxq 'vm: rust-fs-ext4 is not running (stopped)' tmp/ordinary-partition-write/vm-status.log
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.compare-write.outcome != 'skipped'
+        with:
+          name: winfsp-ordinary-partition-comparison
+          path: tmp/ordinary-partition-write/
           if-no-files-found: error
           retention-days: 30
 

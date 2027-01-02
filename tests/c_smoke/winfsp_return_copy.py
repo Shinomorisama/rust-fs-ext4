@@ -20,6 +20,7 @@ ORDINARY_PAYLOADS = {"ReadMe": b"ordinary mixed case\n", "README": b"ordinary up
 CASEFOLD_REFUSAL = "unsupported INCOMPAT features: 0x00020000"
 ORDINARY_PARTITION_MARKER = "ordinary-marker.txt"
 ORDINARY_PARTITION_PAYLOAD = b"Ordinary GPT partition one\n"
+ORDINARY_WRITE_NAME = "ordinary-write.bin"
 
 
 def checked_build(executable: Path, comparison: Path, source: str, image_source: str | None = None) -> str:
@@ -289,7 +290,9 @@ def require_absent(path: Path) -> None:
     raise RuntimeError(f"Unexpected entry from the other partition: {path.name}")
 
 
-def verify_ordinary_partition(executable: Path, comparison: Path, output: Path, source: str) -> None:
+def verify_ordinary_partition(
+    executable: Path, comparison: Path, output: Path, source: str, writable: bool = False,
+) -> None:
     _, filesystem_digest, executable_digest, alias = checked_non_strict_inputs(executable, comparison, source)
     disk, disk_digest, _ = checked_partition_inputs(comparison, filesystem_digest, alias, paired=True)
     expected = json.loads((comparison / "paired" / "ordinary-marker.json").read_text(encoding="utf-8"))
@@ -298,20 +301,43 @@ def verify_ordinary_partition(executable: Path, comparison: Path, output: Path, 
         disposable = Path(work) / disk.name
         shutil.copyfile(disk, disposable)
         require(sha256(disposable) == disk_digest, "Windows partition 1 copy differs from Linux input")
-        command = [str(executable), "mount", str(disposable), "--drive", DRIVE, "--part", "1", "--ro"]
-        with mounted(kernel, command, "RO", output / "ordinary-mount.log") as root:
+        access = "RW" if writable else "RO"
+        command = [str(executable), "mount", str(disposable), "--drive", DRIVE, "--part", "1", f"--{access.lower()}"]
+        with mounted(kernel, command, access, output / "ordinary-mount.log") as root:
             with (root / ORDINARY_PARTITION_MARKER).open("rb") as stream:
                 payload = stream.read()
                 entry = os.fstat(stream.fileno())
             require(payload == ORDINARY_PARTITION_PAYLOAD, "Windows partition 1 payload differs")
             require_absent(root / "fold_indexed")
+            result = {
+                "inode": entry.st_ino, "size": entry.st_size, "payload_sha256": hash_bytes(payload).hexdigest(),
+                "casefold_directory_absent": True,
+            }
+            require(result == expected, "Windows partition 1 marker differs from the Linux report")
+            if writable:
+                copy = root / ORDINARY_WRITE_NAME
+                with copy.open("xb") as stream:
+                    require(stream.write(COPY_PAYLOAD) == len(COPY_PAYLOAD), "Short WinFsp write")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                with copy.open("rb") as stream:
+                    written = stream.read()
+                    new_entry = os.fstat(stream.fileno())
+                require(written == COPY_PAYLOAD, "Windows partition 1 readback differs")
         released = sha256(disposable)
+        if writable:
+            require(released != disk_digest, "Windows partition 1 write did not change the disk")
+            disposable.replace(output / disk.name)
+            (output / "disk.sha256").write_text(f"{released}  {disk.name}\n", encoding="utf-8")
+            (output / "ordinary-write.json").write_text(json.dumps({
+                "source": source, "executable_sha256": executable_digest, "partition": 1,
+                "image_sha256": disk_digest, "released_sha256": released,
+                "flushed": True, "drive_removed": True, "marker": result,
+                "file": {"name": ORDINARY_WRITE_NAME, "inode": new_entry.st_ino, "size": new_entry.st_size,
+                         "payload_sha256": hash_bytes(written).hexdigest()},
+            }, indent=2) + "\n", encoding="utf-8")
+            return
         require(released == disk_digest, "Windows partition 1 read-only release changed the disk")
-    result = {
-        "inode": entry.st_ino, "size": entry.st_size, "payload_sha256": hash_bytes(payload).hexdigest(),
-        "casefold_directory_absent": True,
-    }
-    require(result == expected, "Windows partition 1 marker differs from the Linux report")
     (output / "ordinary-marker.bin").write_bytes(payload)
     (output / "ordinary-return.json").write_text(json.dumps(dict(
         result, partition=1, drive_removed=True, image_sha256=disk_digest, released_sha256=released,
@@ -527,6 +553,7 @@ if __name__ == "__main__":
     modes.add_argument("--linux-edit", action="store_true")
     modes.add_argument("--ordinary-siblings", action="store_true")
     modes.add_argument("--verify-paired-ordinary-mount", action="store_true")
+    modes.add_argument("--write-ordinary-partition", action="store_true")
     modes.add_argument("--verify-public-mount", action="store_true")
     modes.add_argument("--unicode-alias", dest="unicode_case", action="store_const", const="unicode-alias")
     modes.add_argument("--unicode-alias-indexed", dest="unicode_case", action="store_const", const="unicode-alias-indexed")
@@ -549,8 +576,8 @@ if __name__ == "__main__":
     source = os.environ["GITHUB_SHA"]
     if args.ordinary_siblings:
         return_ordinary(executable, comparison, output, source)
-    elif args.verify_paired_ordinary_mount:
-        verify_ordinary_partition(executable, comparison, output, source)
+    elif args.verify_paired_ordinary_mount or args.write_ordinary_partition:
+        verify_ordinary_partition(executable, comparison, output, source, writable=args.write_ordinary_partition)
     elif args.verify_public_mount:
         verify_public_mount(executable, comparison, output, source, args.non_strict, args.partitioned, args.paired_partitions)
     else:
