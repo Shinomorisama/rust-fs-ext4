@@ -12,15 +12,14 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · identify the first blocker to the opt-in strict Windows copy.**
-Confirm the [ordinary GPT round trip](#windows-reopens-the-linux-edit-through-gpt-partition-1).
-Resolve the first demonstrated failure if the round trip fails. After it
-passes, use the current private Windows copy evidence and the [write admission
-conditions](#conditions-still-required-before-enabling-writes) to trace the
-strict copy from mount through explicit release. Record the first remaining
-condition that prevents the private sequence from becoming a supported opt-in
-path, with the exact code and VM evidence needed to qualify it. Keep the
-public writable casefold refusal and scope the private probe to its strict fixture.
+**Next `do next` · run the strict copy from a separate Windows process.**
+Use the [opt-in lifecycle review](#the-strict-windows-copy-needs-a-caller-controlled-checked-mount).
+In the CI scratch adapter, let the existing private host own the verified
+disposable raw fixture from mount readiness through an explicit release
+request. Have a separate process in the same Windows VM drive the existing
+fixed `CopyFileW`, alias and flush sequence. Require drive removal, checked
+finish and cold readback with a clean filesystem in the pinned Linux VM.
+Retain the public writable casefold refusal and the fixed probe scope.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -46,8 +45,8 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 3 | Find the actual stored entry | Both platforms resolved the decomposed Unicode alias in small and indexed directories, and kept the two ordinary sibling spellings distinct. Scratch Windows continuation returned all 1,002 names in 27 responses on fresh and archived images. |
 | 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. The ordinary Windows GPT write stayed inside the selected partition. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
-| 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback, ordinary sibling lookup and scratch indexed continuation passed. Two-partition selection and ordinary GPT write isolation passed. The public Windows return after a Linux edit on the same disk is pending at push. Production integration and hardware validation remain open. |
+| 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write, and recovered the tested private Windows flush failure. Admission remains open. |
+| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback, ordinary sibling lookup and scratch indexed continuation passed. The ordinary GPT round trip passed. A caller-controlled checked WinFsp session is the first missing opt-in lifecycle step. Production integration and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -176,6 +175,36 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### The strict Windows copy needs a caller-controlled checked mount
+
+**First blocker.** The checked copy is currently an in-process CI command.
+It starts WinFsp, runs `CopyFileW` itself, stops the host and explicitly
+finishes the same owned session. The normal Windows CLI has no corresponding
+checked lifecycle that a separate caller can use. The code under review is
+library `6421c86` and pinned adapter `393665e6`. All 20 checks reconcile the
+source, exact CI and archived Windows and Linux results.
+
+| Boundary | What the source and VMs establish |
+|---|---|
+| Mount selection | The CI build injects the probe before CLI parsing and enables `winfsp-copy-probe`. The plain adapter routes writable raw and partition mounts through the generic C ABI. Those routes refuse the casefold bit. The pinned checked probe admits the clean one-group strict profile and validates the internal journal, ownership, allocation counts and selected linear parent before writing mount markers. [CI build](../.github/workflows/casefold-winfsp-checked.yml#L199) · [Adapter dispatch](https://github.com/Shinomorisama/ext4-win-driver/blob/393665e6cf7277422385154deeb8d2e4401dfa93/src/main.rs#L434-L447) · [Strict admission](../src/fs.rs#L781) |
+| Copy and identity | The private session owns the exclusive 64 MiB image copy and binds `Copy-Probe.bin` to its inode and generation. The WinFsp trace verified create, sparse resize, the 5,123-byte write, mtime and the alias reopen. The alternate-spelling duplicate returned `ERROR_FILE_EXISTS` with zero backing writes or flushes. [Session](../src/fs/guarded_chmod.rs#L135) · [Windows build and trace, artifact 18437079299](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53230725870/artifacts/18437079299) |
+| Flush and release | The private probe verified one backing flush, drive removal and successful checked finish. The tested flush failure reached Windows as error 1117, and finish refused with the recovery marker retained and zero cleanup writes or flushes. The pinned normal host's flush callback returns success after optional stat and its drop uses `fs_ext4_umount`. A checked opt-in path needs the private barrier and consuming finish semantics. [Private host](../tests/c_smoke/winfsp_probe_host.rs#L600) · [Public flush](https://github.com/Shinomorisama/ext4-win-driver/blob/393665e6cf7277422385154deeb8d2e4401dfa93/src/mount.rs#L1259-L1278) · [Public drop](https://github.com/Shinomorisama/ext4-win-driver/blob/393665e6cf7277422385154deeb8d2e4401dfa93/src/mount.rs#L250-L259) |
+| Independent readback | Linux cold-opened and checked both the native copy and the recovered copy. The public read-only Windows reopen verified the Linux-edited strict copy. The same run retained both builds' public writable refusals on the strict raw, non-strict raw, single GPT and paired GPT fixtures. [Linux comparison, artifact 18438127452](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53230725870/artifacts/18438127452) · [Public Windows returns, artifact 18438147550](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53230725870/artifacts/18438147550) |
+
+The next test should extend the existing `winfsp_probe_link.rs` command
+and `winfsp_probe_host.rs` lifetime. Keep the owned context and bound file
+identity through Windows mount readiness, the separate client process, and
+explicit release. Record command readiness, the client's native result,
+the file flush, callback shutdown, drive removal, checked finish and the
+released image digest. Require alias-first Linux readback of the original
+stored name, exact payload and inode, and all five checker passes. Use a
+same-run fixture and keep the existing recovery and public refusal controls.
+The controlled client test can run entirely in the current VMs. Qualifying
+general filenames, sizes, callback variants and physical media comes later.
+
+The audit is saved under
+`casefold-evidence/checked-recovery-admission/winfsp-strict-opt-in-review/`.
+
 ### Windows reopens the Linux edit through GPT partition 1
 
 The pinned Linux VM edits the final 1,027 bytes of the ordinary file on
@@ -190,17 +219,21 @@ casefold partition and GPT bytes.
 The pinned Windows build mounts the returned disk with `--part 1 --ro`,
 checks both inodes and payloads, and releases it. The receipt binds those
 observations to the original Windows disk, the edited disk and the final
-whole-disk digest. Exact-source CI is pending at push. This checkpoint
+whole-disk digest. Source `6421c86` passed [WinFsp integration](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53230725870),
+the [strict Linux comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53230725930)
+and [full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53230725868).
+The Windows return was retained as artifact `18437648755`. This checkpoint
 uses two VMs and a disposable GPT disk image.
 
 ### Windows writes within ordinary GPT partition 1
 
 The pinned Windows build uses `mount --part 1 --rw` on a fresh copy of
 the two-partition disk. It verifies the ordinary marker, creates
-`ordinary-write.bin`, flushes the 5,123-byte payload, reads it back and
-releases the drive. Its receipt ties the released disk to the input and
-executable digests. The existing public refusal tests still cover the
-casefold partition.
+`ordinary-write.bin`, requests a Windows file flush, reads back the
+5,123-byte payload and releases the drive. Its receipt ties the released
+disk to the input and executable digests. The public flush receipt records
+Windows API success. The backing-device flush evidence comes from the
+separate checked probe. The public refusal tests cover the casefold partition.
 
 A separate Linux job verifies those receipts, compares every byte before
 and after partition 1 and extracts the written partition. The pinned
@@ -208,7 +241,8 @@ Linux VM judges it with `e2fsck -fn` and opens both files on a cold
 read-only mount. The evidence records both inodes, exact payload hashes,
 unchanged casefold bytes, the checker result and VM shutdown. Source
 `c48e9cd` passed [WinFsp integration](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53227406634)
-and the [strict Linux comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53227406666).
+the [strict Linux comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53227406666)
+and [full CI](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53227406599).
 The Windows image and Linux comparison were retained as artifacts
 `18436353251` and `18436464267`. The VM checkpoint uses a disposable disk image.
 
