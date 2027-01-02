@@ -37,6 +37,15 @@ def set_mtime(fd):
     return before.st_atime_ns
 
 
+def file_report(stream, expected):
+    actual = stream.read()
+    entry = os.fstat(stream.fileno())
+    assert stat.S_ISREG(entry.st_mode) and entry.st_size == len(expected)
+    assert actual == expected
+    return {"inode": entry.st_ino, "size": entry.st_size,
+            "payload_sha256": hashlib.sha256(actual).hexdigest()}
+
+
 phase, = sys.argv[1:]
 if phase == "add-empty-inodes":
     ordinary = os.fsencode(os.environ["MNT"]) + b"/ordinary"
@@ -83,22 +92,27 @@ elif phase == "grow":
 elif phase == "set-mtime":
     with open(alias, "rb") as stream:
         set_mtime(stream.fileno())
-elif phase == "ordinary-partition-write":
+elif phase == "edit-ordinary-partition":
+    path = os.path.join(os.environ["MNT"], "ordinary-write.bin")
+    with open(path, "r+b", buffering=0) as stream:
+        before = file_report(stream, full_payload)
+        assert os.pwrite(stream.fileno(), edited_tail, len(payload)) == len(edited_tail)
+        os.fsync(stream.fileno())
+        stream.seek(0)
+        after = file_report(stream, payload + edited_tail)
+    assert before["inode"] == after["inode"]
+    print(json.dumps({"before": before, "after": after}, sort_keys=True))
+elif phase in ("ordinary-partition-write", "ordinary-partition-edited"):
     root = os.environ["MNT"]
     listed = sorted(os.listdir(root))
     assert listed == ["lost+found", "ordinary-marker.txt", "ordinary-write.bin"]
     files = {}
     for name, expected in [
         ("ordinary-marker.txt", b"Ordinary GPT partition one\n"),
-        ("ordinary-write.bin", full_payload),
+        ("ordinary-write.bin", full_payload if phase == "ordinary-partition-write" else payload + edited_tail),
     ]:
         with open(os.path.join(root, name), "rb") as stream:
-            actual = stream.read()
-            entry = os.fstat(stream.fileno())
-        assert stat.S_ISREG(entry.st_mode) and entry.st_size == len(expected)
-        assert actual == expected
-        files[name] = {"inode": entry.st_ino, "size": entry.st_size,
-                       "payload_sha256": hashlib.sha256(actual).hexdigest()}
+            files[name] = file_report(stream, expected)
     print(json.dumps({"files": files, "names": listed}, sort_keys=True))
 elif phase == "ordinary-siblings":
     directory = os.fsencode(os.environ["MNT"]) + b"/ordinary"

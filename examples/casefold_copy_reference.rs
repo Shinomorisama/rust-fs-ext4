@@ -840,17 +840,45 @@ fn compare_linux_edit(dir: &Path) {
 }
 
 #[cfg(unix)]
+fn check_ordinary_partition(dir: &Path, image_name: &str, readback: &str) {
+    let path = dir.join(format!("{image_name}.img"));
+    let image = path.to_str().unwrap();
+    let report = oracle("e2fsck").args(["-fn", image]).judged();
+    fs::write(
+        dir.join(format!("{image_name}.e2fsck.txt")),
+        report.report(),
+    )
+    .unwrap();
+    report.clean(image_name);
+    save(
+        dir,
+        readback,
+        guest_kernel_read(image, &content_guest(readback)),
+    );
+}
+
+#[cfg(unix)]
+fn edit_ordinary_partition(dir: &Path) {
+    let edited = dir.join("ordinary-edited.img");
+    fs::copy(dir.join("ordinary.img"), &edited).unwrap();
+    let phase = "edit-ordinary-partition";
+    save(
+        dir,
+        phase,
+        guest_kernel_write(edited.to_str().unwrap(), &content_guest(phase)),
+    );
+    let released = fs::read(&edited).unwrap();
+    check_ordinary_partition(dir, "ordinary-edited", "ordinary-partition-edited");
+    assert!(fs::read(edited).unwrap() == released);
+}
+
+#[cfg(unix)]
 fn main() {
     let mode = std::env::args().nth(1);
     if mode.as_deref() == Some("--verify-ordinary-partition-write") {
         let dir = fs::canonicalize("tmp/ordinary-partition-write").unwrap();
-        let path = dir.join("ordinary.img");
-        let image = path.to_str().unwrap();
-        let report = oracle("e2fsck").args(["-fn", image]).judged();
-        fs::write(dir.join("ordinary.e2fsck.txt"), report.report()).unwrap();
-        report.clean("ordinary GPT partition after a Windows write");
-        let phase = "ordinary-partition-write";
-        return save(&dir, phase, guest_kernel_read(image, &content_guest(phase)));
+        check_ordinary_partition(&dir, "ordinary", "ordinary-partition-write");
+        return edit_ordinary_partition(&dir);
     }
     if mode.as_deref() == Some("--non-strict-reference") {
         let dir = Path::new("tmp/non-strict-casefold");

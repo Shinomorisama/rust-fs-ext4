@@ -12,15 +12,15 @@ The goal is a working implementation. Documentation, unit tests, and independent
 
 ## Sol's next batch
 
-**Next `do next` · reopen a Linux edit through the public Windows GPT mount.**
-Confirm the [ordinary Windows write isolation result](#windows-writes-within-ordinary-gpt-partition-1).
-Resolve the first demonstrated failure if the write or independent check fails.
-After it passes, reuse the released two-partition disk. Edit the persisted
-file in place from the pinned Linux VM, verify its unchanged inode and
-the exact new payload, then release it and judge partition 1 clean. Reopen
-partition 1 read-only through the public Windows mount and compare the edit.
-Require all bytes outside partition 1 to match the original disk. Keep
-public casefold writes blocked and the private probe scoped to its strict fixture.
+**Next `do next` · identify the first blocker to the opt-in strict Windows copy.**
+Confirm the [ordinary GPT round trip](#windows-reopens-the-linux-edit-through-gpt-partition-1).
+Resolve the first demonstrated failure if the round trip fails. After it
+passes, use the current private Windows copy evidence and the [write admission
+conditions](#conditions-still-required-before-enabling-writes) to trace the
+strict copy from mount through explicit release. Record the first remaining
+condition that prevents the private sequence from becoming a supported opt-in
+path, with the exact code and VM evidence needed to qualify it. Keep the
+public writable casefold refusal and scope the private probe to its strict fixture.
 
 **Batch limit.** One `do next` means one observable result. Target **10–15
 percentage points of session usage** including review and handoff. Record
@@ -44,10 +44,10 @@ and [write conditions](#conditions-still-required-before-enabling-writes).
 | 1 | Recognize filesystem and directory policy | Both public Windows builds refused writable access and returned the indexed alias read-only on strict and non-strict raw images and single- and two-partition GPT disks. |
 | 2 | Compare names using Unicode 12.1 | Valid UTF-8 subset implemented. Keep malformed names and normalized dot aliases refused. |
 | 3 | Find the actual stored entry | Both platforms resolved the decomposed Unicode alias in small and indexed directories, and kept the two ordinary sibling spellings distinct. Scratch Windows continuation returned all 1,002 names in 27 responses on fresh and archived images. |
-| 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. Broader namespace qualification remains open. |
+| 4 | Create and change files and directories | Private create, sparse resize, the 5,123-byte write and the modification-time update passed in the Linux VM. The ordinary Windows GPT write stayed inside the selected partition. Broader namespace qualification remains open. |
 | 5 | Maintain directory indexes | Selected insertion, split and growth shapes have evidence behind the gate. Qualify needed layouts and safe refusals before enabling them. |
 | 6 | Recover interruptions and admit writes safely | Linux verified recovery on both sides of publication, including the first failed checkpoint write. Admission remains open. |
-| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback, ordinary sibling lookup and scratch indexed continuation passed. Two-partition selection passed. The ordinary writable GPT mount and Linux isolation check are pending at push. Production integration and hardware validation remain open. |
+| 7 | Deliver Windows and device integration | **Active.** Native `CopyFileW`, duplicate refusal, Linux edit readback, ordinary sibling lookup and scratch indexed continuation passed. Two-partition selection and ordinary GPT write isolation passed. The public Windows return after a Linux edit on the same disk is pending at push. Production integration and hardware validation remain open. |
 
 ## Route to a working card
 
@@ -176,6 +176,23 @@ run, while the focused comparisons took about four minutes and ran concurrently.
 
 ## Evidence log
 
+### Windows reopens the Linux edit through GPT partition 1
+
+The pinned Linux VM edits the final 1,027 bytes of the ordinary file on
+a copy of partition 1 from the same-run Windows release. It verifies the
+original inode and 5,123-byte length, flushes the edit and unmounts. A cold
+Linux mount verifies both files and the payload, and `e2fsck -fn` judges
+the edited partition clean. The resulting disk contains the verified
+slice at the exact original partition offset. Its prefix and suffix come
+directly from the verified Windows release, which matched the original
+casefold partition and GPT bytes.
+
+The pinned Windows build mounts the returned disk with `--part 1 --ro`,
+checks both inodes and payloads, and releases it. The receipt binds those
+observations to the original Windows disk, the edited disk and the final
+whole-disk digest. Exact-source CI is pending at push. This checkpoint
+uses two VMs and a disposable GPT disk image.
+
 ### Windows writes within ordinary GPT partition 1
 
 The pinned Windows build uses `mount --part 1 --rw` on a fresh copy of
@@ -189,8 +206,11 @@ A separate Linux job verifies those receipts, compares every byte before
 and after partition 1 and extracts the written partition. The pinned
 Linux VM judges it with `e2fsck -fn` and opens both files on a cold
 read-only mount. The evidence records both inodes, exact payload hashes,
-unchanged casefold bytes, the checker result and VM shutdown. Exact-source
-CI is pending at push. The VM checkpoint uses a disposable disk image.
+unchanged casefold bytes, the checker result and VM shutdown. Source
+`c48e9cd` passed [WinFsp integration](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53227406634)
+and the [strict Linux comparison](https://github.com/Shinomorisama/rust-fs-ext4/actions/runs/53227406666).
+The Windows image and Linux comparison were retained as artifacts
+`18436353251` and `18436464267`. The VM checkpoint uses a disposable disk image.
 
 ### Windows selects the requested GPT partition
 

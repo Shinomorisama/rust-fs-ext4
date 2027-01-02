@@ -887,7 +887,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Check the released partition and compare the cold Linux readback
+      - name: Check the released partition, edit it in Linux and produce the return disk
         id: compare-write
         run: |
           set -euo pipefail
@@ -900,6 +900,7 @@ jobs:
             target/debug/examples/casefold_copy_reference --verify-ordinary-partition-write \
             2>&1 | tee "$evidence/linux.log"
           python3 tests/c_smoke/winfsp_partition_write.py "${inputs[@]}" --readback
+          python3 tests/c_smoke/winfsp_partition_write.py "${inputs[@]}" --assemble-edit
       - name: Verify comparison VM shutdown
         if: always() && steps.compare-write.outcome != 'skipped'
         run: |
@@ -913,6 +914,57 @@ jobs:
         with:
           name: winfsp-ordinary-partition-comparison
           path: tmp/ordinary-partition-write/
+          if-no-files-found: error
+          retention-days: 30
+
+  return-ordinary-edit-to-windows:
+    needs: check-ordinary-partition-write
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-non-strict-fixture
+          path: ${{ runner.temp }}/winfsp-edit-fixture/
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-ordinary-partition-write
+          path: ${{ runner.temp }}/winfsp-edit-windows/
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-copy-probe-build
+          path: ${{ runner.temp }}/winfsp-edit-build/
+      - uses: actions/download-artifact@v4
+        with:
+          name: winfsp-ordinary-partition-comparison
+          path: ${{ runner.temp }}/winfsp-edit-linux/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the WinFsp runtime
+        run: choco install winfsp --yes --no-progress
+      - name: Read the Linux edit through public Windows GPT partition 1
+        id: return-edit
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$(Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin');$env:PATH"
+          $temp = $env:RUNNER_TEMP
+          $evidence = "$temp/winfsp-ordinary-edit-return"
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          python tests/c_smoke/winfsp_partition_write.py "$temp/winfsp-edit-fixture" "$temp/winfsp-edit-windows" `
+            "$temp/winfsp-edit-build" "$temp/winfsp-edit-linux" $env:GITHUB_SHA --return-to-windows $evidence
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.return-edit.outcome != 'skipped'
+        with:
+          name: winfsp-ordinary-edit-return
+          path: ${{ runner.temp }}/winfsp-ordinary-edit-return/
           if-no-files-found: error
           retention-days: 30
 
